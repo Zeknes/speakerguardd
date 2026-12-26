@@ -169,7 +169,7 @@ impl Params {
         }
         let link_channel_energies = bool_word(words[1])?;
         let latency_frames = usize::try_from(words[2] as i64).ok()?;
-        if words[2] != latency_frames as f64 || !(1..=4096).contains(&latency_frames) {
+        if words[2] != latency_frames as f64 || !matches!(latency_frames, 256 | 384 | 512) {
             return None;
         }
         let conservative_fallback = bool_word(words[3])?;
@@ -618,10 +618,11 @@ impl FftPlan {
         let (has_radix3, m) = if n.is_power_of_two() {
             (false, n)
         } else {
-            debug_assert_eq!(n % 3, 0);
-            debug_assert!((n / 3).is_power_of_two());
+            assert_eq!(n % 3, 0, "FftPlan length {n} must be 2^k or 3*2^k");
+            assert!((n / 3).is_power_of_two(), "FftPlan length {n} must be 2^k or 3*2^k");
             (true, n / 3)
         };
+        assert!(m >= 16, "FftPlan radix-2/4 sub-length {m} (from n={n}) must be >= 16");
         let log2_m = m.trailing_zeros() as usize;
         let first_radix2 = (log2_m & 1) == 1;
 
@@ -2851,6 +2852,22 @@ mod tests {
             assert!(run.state.iter().all(|s| s.spectral.history.iter().all(|v| *v == 0.0)));
             assert!(run.state.iter().all(|s| s.velocity_history == [0.0; 2]));
             assert!(run.state.iter().all(|s| s.mask.db == 0.0 && s.mask.at == 0));
+        }
+    }
+
+    #[test]
+    fn from_words_rejects_unsupported_latency_frames() {
+        let p = synthetic();
+        let mut words = vec![0.0; Params::WORDS];
+        p.to_words(&mut words);
+        for ok_delay in [256usize, 384, 512] {
+            words[2] = ok_delay as f64;
+            let parsed = Params::from_words(&words).expect("supported delay must parse");
+            assert_eq!(parsed.latency_frames, ok_delay);
+        }
+        for bad_delay in [0usize, 1, 128, 300, 320, 640, 4096] {
+            words[2] = bad_delay as f64;
+            assert!(Params::from_words(&words).is_none(), "delay {bad_delay} must be refused");
         }
     }
 }
