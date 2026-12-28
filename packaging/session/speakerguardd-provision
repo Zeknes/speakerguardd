@@ -1922,7 +1922,34 @@ def read_preparing(p):
         return None
     if pid <= 0 or not _pid_alive(pid):
         return None
+    if kv.get("stage") == "wait-network":
+        return None
     return kv
+
+
+def _shared_wait_deadline(p, uid, pid, limit):
+    """One shared monotonic deadline for wait_preparing() and cmd_wait_ready()
+    for a given preparation pid, so both waits together never exceed `limit`."""
+    now = time.monotonic()
+    default = now + limit
+    udir = os.path.join(p.run_user, str(uid))
+    if not os.path.isdir(udir):
+        return default
+    path = os.path.join(udir, "speakerguardd-wait-deadline")
+    try:
+        with open(path) as f:
+            parts = f.read().split()
+        if len(parts) == 2 and parts[0] == str(pid):
+            saved = float(parts[1])
+            if saved <= default:
+                return saved
+    except (OSError, ValueError):
+        pass
+    try:
+        write_atomic(path, f"{pid} {default:.6f}\n", mode=0o600)
+    except OSError:
+        pass
+    return default
 
 
 def preparing_pending(p):
@@ -1956,6 +1983,7 @@ def wait_preparing(p, limit=PREPARING_WAIT_S, etc="/etc"):
         return
     log("speaker protection is being prepared at first boot: holding PipeWire briefly so it starts with the speaker graph")
     t0 = time.monotonic()
+    deadline = _shared_wait_deadline(p, uid, st.get("pid", ""), limit)
     while True:
         st = read_preparing(p)
         if st is None:
@@ -1967,7 +1995,7 @@ def wait_preparing(p, limit=PREPARING_WAIT_S, etc="/etc"):
         if st.get("stage") in ("need-session", "verify-user") and st.get("uid") == str(uid):
             log(f"speaker graph ready for this session's PipeWire ({time.monotonic() - t0:.1f} s)")
             return
-        if time.monotonic() - t0 >= limit:
+        if time.monotonic() >= deadline:
             log(f"speaker preparation still running after {limit:.0f} s: starting PipeWire now")
             return
         time.sleep(0.1)
@@ -3043,7 +3071,10 @@ def cmd_wait_ready(args, p):
     if not _is_regular_uid(uid, args.etc):
         return 0
     limit = max(0.0, float(args.timeout))
-    t0 = time.monotonic()
+    st = read_preparing(p)
+    if st is None:
+        return 0
+    deadline = _shared_wait_deadline(p, uid, st.get("pid", ""), limit)
     announced = False
     while True:
         if read_preparing(p) is None:
@@ -3051,7 +3082,7 @@ def cmd_wait_ready(args, p):
         if not announced:
             log("Preparing speakers...")
             announced = True
-        if time.monotonic() - t0 >= limit:
+        if time.monotonic() >= deadline:
             log(f"speaker preparation still running after {limit:.0f} s: continuing to desktop")
             return 0
         time.sleep(0.1)

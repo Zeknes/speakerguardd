@@ -2401,6 +2401,107 @@ class OotbFirstbootAndRetry(unittest.TestCase):
                 self.assertEqual(rc, up.EXIT_RETRY)
                 self.assertTrue(os.path.exists(retry_path))
 
+    def test_offline_wait_does_not_publish_preparing_state_until_ipsw_answers(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import collect, ipsw, upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            sp = os.path.join(d, "run", "seat-pending")
+            a = types.SimpleNamespace(
+                store=os.path.join(d, "store"), adt=None, at_boot=True, force=False, ipsw=None,
+                no_switch=False, chosen=collect.CHOSEN_SPID, installer_dirs=[],
+                scratch=os.path.join(d, "s"), seat_pending=sp, notice=os.path.join(d, "run", "notice"),
+            )
+            prep_path = os.path.join(up.graph_dir_of(a), "preparing.state")
+            seen_preparing_during_sleep = []
+            now = [0.0]
+            def fake_sleep(dt):
+                seen_preparing_during_sleep.append(os.path.exists(prep_path))
+                now[0] += dt
+            ident = types.SimpleNamespace(board="j700", acoustic="44", unit="u1")
+            with mock.patch.object(up.aea_ro, "have_lzfse", return_value=True), \
+                    mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                    mock.patch.object(ipsw, "use_connect"), \
+                    mock.patch.object(ipsw, "open_system", side_effect=ipsw.IpswUnavailable("offline")):
+                with contextlib.redirect_stderr(__import__("io").StringIO()):
+                    with self.assertRaises(up.Unreachable):
+                        up.acquire_waiting(ident, a, wait=12, sleep=fake_sleep, clock=lambda: now[0])
+            self.assertTrue(seen_preparing_during_sleep)
+            self.assertEqual(seen_preparing_during_sleep, [False] * len(seen_preparing_during_sleep))
+            self.assertFalse(os.path.exists(prep_path))
+
+            # Once open_system() answers, preparing.state is published as fetch;
+            # if collect.stage() then drops with AeaUnavailable, acquire_waiting()
+            # clears preparing.state before sleeping for the next attempt.
+            seen_during_stage = []
+            seen_after_drop = []
+            now[0] = 0.0
+            def fake_stage(*_a, **_kw):
+                seen_during_stage.append(up.read_text(prep_path))
+                raise up.aea_ro.AeaUnavailable("dropped")
+            def fake_sleep2(dt):
+                seen_after_drop.append(os.path.exists(prep_path))
+                now[0] += dt
+            with mock.patch.object(up.aea_ro, "have_lzfse", return_value=True), \
+                    mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                    mock.patch.object(ipsw, "use_connect"), \
+                    mock.patch.object(ipsw, "open_system", return_value=(object(), object(), "26B123", "https://example/x.ipsw")), \
+                    mock.patch.object(collect, "stage", side_effect=fake_stage):
+                with contextlib.redirect_stderr(__import__("io").StringIO()):
+                    with self.assertRaises(up.Unreachable):
+                        up.acquire_waiting(ident, a, wait=12, sleep=fake_sleep2, clock=lambda: now[0])
+            self.assertTrue(all(s and "stage=fetch" in s for s in seen_during_stage))
+            self.assertTrue(seen_after_drop)
+            self.assertEqual(seen_after_drop, [False] * len(seen_after_drop))
+            self.assertFalse(os.path.exists(prep_path))
+
+    def test_manual_retry_rearms_boot_retry_timer_and_separates_counters(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            sp = os.path.join(d, "run", "seat-pending")
+            a = types.SimpleNamespace(at_boot=True, seat_pending=sp)
+            retry_path = os.path.join(up.graph_dir_of(a), "retry.state")
+            armed = []
+            with mock.patch.object(up, "preparing_sink_on"), \
+                    mock.patch.object(up, "preparing_sink_off"), \
+                    mock.patch.object(up, "schedule_retry", side_effect=lambda s: armed.append(s) or True), \
+                    mock.patch.object(up, "locked", contextlib.nullcontext), \
+                    mock.patch.object(os, "geteuid", return_value=0):
+                # Manual run with existing retry.state re-arms timer on Retry.
+                up.mark_retry_pending(a, 60, "network")
+                self.assertTrue(os.path.exists(retry_path))
+                with mock.patch.object(up, "cmd_run", side_effect=up.Unreachable("still offline")):
+                    with contextlib.redirect_stderr(__import__("io").StringIO()):
+                        rc = up.main(["run", "--seat-pending", sp, "--scratch", os.path.join(d, "s")])
+                self.assertEqual(rc, up.EXIT_RETRY)
+                self.assertEqual(armed, [60])
+                self.assertTrue(os.path.exists(retry_path))
+
+                # Manual run WITHOUT retry.state does not arm any timer.
+                armed.clear()
+                up.clear_retry_pending(a)
+                with mock.patch.object(up, "cmd_run", side_effect=up.Unreachable("still offline")):
+                    with contextlib.redirect_stderr(__import__("io").StringIO()):
+                        rc = up.main(["run", "--seat-pending", sp, "--scratch", os.path.join(d, "s")])
+                self.assertEqual(rc, up.EXIT_RETRY)
+                self.assertEqual(armed, [])
+
+            # Network retries do not consume graph-unsteady retry budget.
+            for _ in range(len(up.RETRY_DELAYS_S) + 2):
+                self.assertIsNotNone(up.next_retry_delay(a, endless=True, kind="network"))
+            got_unsteady = [up.next_retry_delay(a, endless=False, kind="unsteady") for _ in range(len(up.RETRY_DELAYS_S) + 1)]
+            self.assertEqual(got_unsteady, [*up.RETRY_DELAYS_S, None])
+            up.reset_retry_count(a)
+            self.assertEqual(up.next_retry_delay(a, endless=True, kind="network"), up.RETRY_DELAYS_S[0])
+            self.assertEqual(up.next_retry_delay(a, endless=False, kind="unsteady"), up.RETRY_DELAYS_S[0])
+
+
 
 
 

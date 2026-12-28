@@ -266,6 +266,7 @@ def from_ipsw(identity, a, spid, known, scratch):
     except ipsw.IpswError as e:
         raise collect.CollectError(str(e)) from None
     say(f"macOS {build} restore image ({url.rsplit('/', 1)[-1]}), by ranges")
+    mark_preparing(a, "fetch")
     st = tempfile.mkdtemp(prefix="stage-", dir=scratch)
     try:
         collect.stage(vol, identity.acoustic, st)
@@ -329,6 +330,7 @@ def acquire_waiting(identity, a, wait, sleep=time.sleep, clock=time.monotonic):
         try:
             return acquire(identity, a)
         except Unreachable as e:
+            clear_preparing(a)
             if clock() + 5 > deadline:
                 raise
             if not told:
@@ -637,6 +639,23 @@ def clear_retry_pending(a):
     preparing_sink_off()
 
 
+def retry_pending_delay(a):
+    """If retry.state exists from an earlier boot run, return its scheduled
+    delay in seconds (defaulting to RETRY_DELAYS_S[0]); else None."""
+    path = os.path.join(graph_dir_of(a), "retry.state")
+    if not os.path.exists(path):
+        return None
+    try:
+        for line in (read_text(path) or "").splitlines():
+            if line.startswith("next="):
+                val = int(line.split("=", 1)[1].strip())
+                if val > 0:
+                    return val
+    except ValueError:
+        pass
+    return RETRY_DELAYS_S[0]
+
+
 def preparing_sink_on():
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         p = tool("speakerguardd-provision")
@@ -678,9 +697,10 @@ def schedule_retry(delay_s, unit="aurora-speaker-upgrade.service"):
 
 
 def reset_retry_count(a):
-    path = os.path.join(run_dir_of(a), "unsteady-tries")
-    with contextlib.suppress(OSError):
-        os.unlink(path)
+    d = run_dir_of(a)
+    for name in ("unsteady-tries", "network-tries"):
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(d, name))
 
 
 def write_notice(text, path=None):
@@ -739,14 +759,15 @@ def note_switching(a):
         mark_seat_pending(path, seat0_host())
 
 
-def next_retry_delay(a, endless=False):
+def next_retry_delay(a, endless=False, kind="unsteady"):
     """Return the next delay in seconds from RETRY_DELAYS_S (30 s, 1, 2, 5,
-    10 min), incrementing the per-boot retry counter in /run. Returns None
-    once the schedule is exhausted (unless `endless`, which repeats the final
-    10 min interval, e.g. while waiting for Wi-Fi on an offline first boot)."""
+    10 min), incrementing the per-boot retry counter for `kind` in /run.
+    Returns None once the schedule is exhausted (unless `endless`, which
+    repeats the final 10 min interval, e.g. while waiting for Wi-Fi on an
+    offline first boot)."""
     if not getattr(a, "at_boot", False):
         return None
-    path = os.path.join(run_dir_of(a), "unsteady-tries")
+    path = os.path.join(run_dir_of(a), f"{kind}-tries")
     try:
         tries = int(read_text(path) or 0)
     except (OSError, ValueError):
@@ -1721,7 +1742,8 @@ def _cmd_run(a):
     wait = NET_WAIT_S if getattr(a, "at_boot", False) \
         and not os.path.lexists(getattr(a, "seat_pending", None) or SEAT_PENDING) else 0
     note_switching(a)
-    mark_preparing(a, "fetch")
+    if stored:
+        mark_preparing(a, "fetch")
     try:
         try:
             b, prov = stored or acquire_waiting(identity, a, wait)
@@ -1737,7 +1759,7 @@ def _cmd_run(a):
             clear_preparing(a)
             if getattr(a, "at_boot", False):
                 mark_seat_pending(getattr(a, "seat_pending", None))
-                delay = next_retry_delay(a, endless=True)
+                delay = next_retry_delay(a, endless=True, kind="network")
                 e.retry_delay = delay
                 mark_retry_pending(a, delay or RETRY_DELAYS_S[0], "network")
                 floor_notice(a, mode,
@@ -2147,6 +2169,13 @@ def main(argv=None):
             if held_lock:
                 clear_retry_pending(a)
             return EXIT_RETRY
+        if held_lock:
+            # A manual run stopped the boot retry timer while holding the lock;
+            # if a boot retry is still pending, re-arm the timer so background
+            # retries resume once the network or audio graph is ready.
+            pending_delay = retry_pending_delay(a)
+            if pending_delay is not None and schedule_retry(pending_delay):
+                say(f"re-armed pending retry {_fmt_delay(pending_delay)}")
         return EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")

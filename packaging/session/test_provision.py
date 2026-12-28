@@ -4757,6 +4757,30 @@ class OotbFirstbootTests(Base):
         prov.wait_preparing(self.p, limit=5.0)
         self.assertEqual(len(naps2), 2)
 
+    def test_wait_preparing_and_wait_ready_share_one_deadline_and_skip_wait_network(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        os.makedirs(os.path.join(self.p.run_user, str(os.getuid())), exist_ok=True)
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        # stage=wait-network is ignored by both waits (offline first boot).
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=wait-network\npid={os.getpid()}\n")
+        now = [100.0]
+        def fake_sleep(dt):
+            now[0] += dt
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov.time, "sleep", fake_sleep)
+        prov.wait_preparing(self.p, limit=30.0)
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=30.0), self.p), 0)
+        self.assertEqual(now[0], 100.0)
+        # Active stage=fetch: running wait_preparing() and cmd_wait_ready() back
+        # to back for the same preparation pid shares one 30 s budget (not 60 s).
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        prov.wait_preparing(self.p, limit=30.0)
+        after_wait = now[0]
+        self.assertGreaterEqual(after_wait, 130.0)
+        self.assertLessEqual(after_wait, 130.2)
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=30.0), self.p), 0)
+        self.assertEqual(now[0], after_wait)
+
 
 class ProvisionUpgradeOverlapTest(Base):
     """Regression tests for the J615 first-boot overlap between
