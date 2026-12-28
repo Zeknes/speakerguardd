@@ -374,7 +374,7 @@ def fnum(x):
     return None if not math.isfinite(x) else x
 
 
-def write_trace(d, c, meta):
+def write_trace(d, c, meta, *, require_full_controller=False):
     import numpy as np
     import lsm2logs
 
@@ -387,6 +387,8 @@ def write_trace(d, c, meta):
     lsm = lsm2logs.load_dir(os.path.join(d, "logs")) if unit == "lsm2" else None
     if lsm is not None and lsm["overwrites"]:
         raise ValueError(f"{c['name']}: overwritten LSM2 controller logs")
+    if require_full_controller and (lsm is None or "ControllerThermalLog" not in lsm):
+        raise ValueError(f"{c['name']}: missing LSM2 thermal log")
     if lsm is not None and "ControllerThermalLog" in lsm:
         thermal = lsm["ControllerThermalLog"]
         cf = lsm.get("ControllerFrameLog")
@@ -397,6 +399,11 @@ def write_trace(d, c, meta):
         if cf["nch"] != nchan or thermal["nch"] != nchan:
             raise ValueError(f"{c['name']}: LSM2 controller logs disagree with {nchan}-channel stream")
         cframe_end = np.cumsum(cf["n"])
+        # A law comparison needs both sides of the transition. Otherwise
+        # searchsorted repeats the last decision after both logs stop.
+        if require_full_controller and cframe_end[-1] != meta["frames"]:
+            raise ValueError(f"{c['name']}: controller coverage {cframe_end[-1]} frames "
+                             f"for a {meta['frames']}-frame render")
         th = np.stack(thermal["data"]).reshape(-1, nchan, 5)
         ctl = np.stack(cf["data"])
         # ControllerFrameLog fields in order (SPEC-LSM2 section 10).

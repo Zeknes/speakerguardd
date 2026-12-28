@@ -29,6 +29,7 @@ class Lsm2Capture(unittest.TestCase):
         self.case = dict(name="lsm2-law-step", unit="lsm2", q=4, runtime=False,
                          gen=lambda n: np.ones((8, n), dtype=np.float32))
         self.thermal_width = None
+        self.frame_count = 2
         self.thermal_lengths = [4, 4]
 
     def render(self, args, env, cwd):
@@ -44,13 +45,15 @@ class Lsm2Capture(unittest.TestCase):
         if "RIGPREF_LSMv2EnableLogging" in env:
             # Every axis, lane and controller frame has a distinct marker.
             frame = [n]
-            for base in (0, 100):
+            for base in range(0, 100 * self.frame_count, 100):
                 frame.append(4)
                 for axis in (10, 20, 30, 40):
                     frame.extend(base + axis + ch for ch in range(n))
                 frame.extend([1, 2, 3, 4, base + 50])
                 frame.extend(base + 60 + ch for ch in range(n))
             np.asarray(frame, "<f4").tofile(d / "logs/test_ControllerFrameLog.bin")
+            if self.thermal_lengths is None:
+                return 0, "", "", 1
             width = self.thermal_width or n
             thermal = [width]
             for i, frames in enumerate(self.thermal_lengths):
@@ -119,6 +122,22 @@ class Lsm2Capture(unittest.TestCase):
                 self.thermal_width, self.thermal_lengths = width, lengths
                 with self.assertRaises(ValueError):
                     laws.run_case(self.case, self.root)
+                self.assertFalse((self.root / self.case["name"] / "trace.jsonl").exists())
+
+    def test_missing_thermal_log_is_only_allowed_for_partial_captures(self):
+        self.thermal_lengths = None
+        with self.assertRaisesRegex(ValueError, "missing LSM2 thermal"):
+            laws.run_case(self.case, self.root)
+        laws.run_case(dict(self.case, logmask="2"), self.root)
+
+    def test_equal_controller_logs_must_cover_the_render(self):
+        # A shared truncation would carry the first decision through the step.
+        for count in (1, 3):
+            with self.subTest(records=count):
+                self.frame_count = count
+                self.thermal_lengths = [4] * count
+                with self.assertRaisesRegex(ValueError, "controller coverage"):
+                    laws.run_case(dict(self.case, ch=4), self.root, force=True)
                 self.assertFalse((self.root / self.case["name"] / "trace.jsonl").exists())
 
     def test_invalid_width_preserves_previous_capture(self):
