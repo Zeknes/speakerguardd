@@ -374,6 +374,15 @@ def fnum(x):
     return None if not math.isfinite(x) else x
 
 
+def thermal_substep_frames(rate):
+    # Match sgv2-core/src/lsm2.rs: Run::new divides controller_frames
+    # into SUBSTEPS. The controller doubles at the second rate family
+    # and stays at that size for higher rates.
+    family = max(1, int(rate / 48000 + 0.5))
+    controller = 192 if rate == 32000 else min(256 * family, 512)
+    return controller // 8
+
+
 def write_trace(d, c, meta, *, require_full_controller=False):
     import numpy as np
     import lsm2logs
@@ -392,9 +401,10 @@ def write_trace(d, c, meta, *, require_full_controller=False):
     if lsm is not None and "ControllerThermalLog" in lsm:
         thermal = lsm["ControllerThermalLog"]
         cf = lsm.get("ControllerFrameLog")
-        # The trace pairs both logs by record index. Check the stream width
-        # and every record boundary before opening an existing trace for write.
-        if cf is None or not cf["data"] or not np.array_equal(cf["n"], thermal["n"]):
+        # Frame records count audio frames, thermal records count substeps.
+        # Compare every interval, including a short last one, before pairing.
+        step = thermal_substep_frames(meta["sr"])
+        if cf is None or not cf["data"] or not np.array_equal(cf["n"], thermal["n"] * step):
             raise ValueError(f"{c['name']}: mismatched LSM2 frame and thermal records")
         if cf["nch"] != nchan or thermal["nch"] != nchan:
             raise ValueError(f"{c['name']}: LSM2 controller logs disagree with {nchan}-channel stream")

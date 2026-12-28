@@ -101,7 +101,7 @@ def run_case(c, outroot, force=False):
     inputs = args + [json.dumps(cc, sort_keys=True, default=str)]
     if unit == "lsm2":
         # Older traces can repeat a stale decision through the onset.
-        inputs.append("full-controller-coverage")
+        inputs.append("full-controller-coverage-substeps")
     key = capture.inputs_key(inputs, sig, runtime_file, cfprops)
     if not force and capture.cached(d, key):
         return d
