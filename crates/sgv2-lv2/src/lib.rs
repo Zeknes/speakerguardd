@@ -75,6 +75,7 @@ use core::ffi::{c_char, c_void};
 use sgv2_core::prestage::PreStage;
 use sgv2_core::{
     atsp, lsm2, placeholder, spp3, FailSafe, HandOff, Health, Io, ProtectionUnit, Telemetry, UnitKind, MAX_CHANNELS,
+    QUALIFIED_SPEAKER_RATE,
 };
 
 #[repr(C)]
@@ -211,10 +212,6 @@ pub enum LoadError {
     Refused,
     NotImplemented,
 }
-
-/// Only this rate is eligible for live speaker protection. The offline
-/// models can still be evaluated at other rates.
-pub const QUALIFIED_SPEAKER_RATE: u32 = 48_000;
 
 /// Build the unit for a variant from blob bytes (or the placeholder), and
 /// the blob's deployment CRC as its identity. Not real time.
