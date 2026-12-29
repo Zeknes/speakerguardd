@@ -180,6 +180,11 @@ class NoSeatUser(Failed):
 EXIT_NO_SEAT = 2
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
 UPGRADE_UNIT = "aurora-speaker-upgrade.service"
+UPGRADE_LOCK = "/run/aurora-speaker-upgrade.lock"
+UPGRADE_INTERFACE = "/var/lib/aurora-speaker-upgrade/interface"
+PREPARE_LOCK_ENV = "SGV2_PREPARE_LOCK_PID"
+UPGRADE_LOCK_ENV = "SGV2_UPGRADE_LOCK_PID"
+UPGRADE_WAIT_S = 35.0
 
 
 class Paths:
@@ -217,6 +222,9 @@ class Paths:
         # The user the speakers are being moved to (handover), while they move
         self.handover = os.path.join(self.graph, "handover")
         self.host_lock = os.path.join(self.graph, "host.lock")
+        self.prepare_lock = os.path.join(self.graph, "prepare.lock")
+        self.upgrade_lock = r(UPGRADE_LOCK)
+        self.upgrade_interface = r(UPGRADE_INTERFACE)
         self.pipewire_graph_reloaded = os.path.join(self.graph, "pipewire-dropin.reloaded")
         # The built-in microphone (mic_step): its blob, binding and record
         # beside the speakers', never in them
@@ -730,19 +738,131 @@ def is_generated(path):
         return False
 
 
+def _is_ancestor_pid(pid):
+    """True when `pid` is this process or an ancestor of it (/proc)."""
+    cur = os.getpid()
+    seen = set()
+    while cur > 1 and cur not in seen:
+        if cur == pid:
+            return True
+        seen.add(cur)
+        try:
+            with open(f"/proc/{cur}/stat") as f:
+                rest = f.read().rsplit(")", 1)[1].split()
+            cur = int(rest[1])
+        except (OSError, IndexError, ValueError):
+            return False
+    return False
+
+
+def _held_by_ancestor(env_name):
+    holder = os.environ.get(env_name, "")
+    return holder.isdigit() and _is_ancestor_pid(int(holder))
+
+
+@contextlib.contextmanager
+def prepare_lock(p):
+    """Serialize speaker preparation (speakerguardd-provision run/activate/
+    deactivate and aurora-speaker-upgrade's prepare/selfcheck/rollback steps)
+    so two preparers never race on /etc/speakerguardd, /var/lib/speakerguardd,
+    /run/speakerguardd-graph, or the seat user's audio session. Direct child
+    subprocesses spawned by the lock holder re-enter without deadlocking."""
+    if _held_by_ancestor(PREPARE_LOCK_ENV):
+        yield
+        return
+    os.makedirs(p.graph, mode=0o755, exist_ok=True)
+    fd = os.open(p.prepare_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _seat_pending_path(args, p):
+    sp = getattr(args, "seat_pending", None) or SEAT_PENDING
+    if p.root and sp == SEAT_PENDING:
+        return os.path.join(p.root, SEAT_PENDING.lstrip("/"))
+    return sp
+
+
+def _read_upgrade_interface(p):
+    try:
+        with open(p.upgrade_interface) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _upgrade_lock_busy(lock_path):
+    """True when another process currently holds `lock_path` (flock LOCK_EX)."""
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def wait_for_upgrade(p, lock_path=None, limit=UPGRADE_WAIT_S):
+    """Wait while an active aurora-speaker-upgrade holds its lock so the seat
+    follower never interrupts an in-flight switch or selfcheck_live(). Direct
+    child calls from aurora-speaker-upgrade (hand_over_if_seat_moved) bypass
+    the wait. Returns True once clear, False if still busy after `limit`."""
+    if _held_by_ancestor(UPGRADE_LOCK_ENV):
+        return True
+    path = lock_path or p.upgrade_lock
+    if p.root and path == UPGRADE_LOCK:
+        path = p.upgrade_lock
+    if not _upgrade_lock_busy(path):
+        return True
+    log("aurora-speaker-upgrade is running: waiting for it to finish before checking seat0")
+    deadline = time.monotonic() + max(0.0, float(limit))
+    while _upgrade_lock_busy(path):
+        if time.monotonic() >= deadline:
+            log("aurora-speaker-upgrade is still running: leaving seat0 to it")
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def cmd_run(args, p):
     """`run`: the speakers (run_speakers), then the built-in microphone
     (mic_step). The exit status is the speakers' alone."""
-    code = run_speakers(args, p)
-    try:
-        mic_step(args, p)
-    except Exception as e:  # noqa: BLE001 - the microphone never changes the speakers' result
-        log(f"microphone: internal error: {type(e).__name__}: {e}")
-    try:
-        spatial_step(args, p)
-    except Exception as e:  # noqa: BLE001 - spatial audio never changes the speakers' result
-        log(f"spatial: internal error: {type(e).__name__}: {e}")
-    return code
+    with prepare_lock(p):
+        # If an external invocation (speakerguardd-v2-provision.service) ran
+        # while aurora-speaker-upgrade deferred or rolled back this boot's
+        # switch (seat-pending present, no interface=v2, no SGV2_BUNDLE
+        # override), leave speaker preparation to aurora-speaker-upgrade
+        # instead of failing and restarting the user's audio session.
+        if (not _held_by_ancestor(PREPARE_LOCK_ENV)
+                and not getattr(args, "bundle", None)
+                and upgrade_seat_pending(_seat_pending_path(args, p))
+                and _read_upgrade_interface(p) != "v2"
+                and not read_kv(p.override).get("SGV2_BUNDLE")):
+            if is_generated(p.conf):
+                unlink(p.conf)
+            log("aurora-speaker-upgrade has a pending boot switch (seat-pending): deferring provisioning to it")
+            return EXIT_NO_SEAT
+        code = run_speakers(args, p)
+        try:
+            mic_step(args, p)
+        except Exception as e:  # noqa: BLE001 - the microphone never changes the speakers' result
+            log(f"microphone: internal error: {type(e).__name__}: {e}")
+        try:
+            spatial_step(args, p)
+        except Exception as e:  # noqa: BLE001 - spatial audio never changes the speakers' result
+            log(f"spatial: internal error: {type(e).__name__}: {e}")
+        return code
 
 
 def cmd_mic(args, p):
@@ -1531,6 +1651,7 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
     if not units:
         unlink(p.session_stopped)
         return []
+    graph_unit = resolve_installed_graph_unit(p, graph_unit) or graph_unit or "speakerguardd-graph.service"
     order = [u for u in SESSION_SOCKETS[::-1] + SESSION_SERVICES[::-1] if u in units]
     if os.path.exists(p.deferred):
         # The switch test is pending: the graph unit waits for it to end, and
@@ -1642,6 +1763,11 @@ def generate_graph(p):
 def cmd_activate(args, p):
     """The self-check passed: generate the graph from its record, then
     bring the seat user's session onto it."""
+    with prepare_lock(p):
+        return _cmd_activate(args, p)
+
+
+def _cmd_activate(args, p):
     conf = read_kv(p.conf)
     ensure_pipewire_graph_requirement(p, getattr(args, "graph_unit", None), conf.get("SGV2_USER"))
     if not conf.get("SGV2_USER"):
@@ -1699,6 +1825,11 @@ def cmd_deactivate(args, p):
     the seat user's running session back onto the distribution's own speaker
     graph now, instead of at the next boot. No speaker daemon takes over:
     the kernel's own limit holds the speakers."""
+    with prepare_lock(p):
+        return _cmd_deactivate(args, p)
+
+
+def _cmd_deactivate(args, p):
     import gen
 
     conf = read_kv(p.conf)
@@ -2597,7 +2728,7 @@ def locked_handover(args, p, name, mic):
             r = subprocess.run(["systemctl", "restart", "--job-mode=ignore-dependencies", args.unit])
             if r.returncode != 0:
                 log(f"{args.unit} did not restart: the speakers stay at the kernel's floor")
-        elif not queued and starts_at_boot(args.unit):
+        elif not queued and starts_at_boot(args.unit) and not upgrade_seat_pending(_seat_pending_path(args, p)):
             subprocess.run(["systemctl", "restart", "--no-block", args.unit])
     finally:
         unlink(p.handover)
@@ -2684,6 +2815,8 @@ def seat_changed(path, seen, limit):
 def seat_round(args, p):
     """One look at seat0: True when the speakers moved, None when a unit was
     restarted that takes it from here, False when there was nothing to do."""
+    if not wait_for_upgrade(p, getattr(args, "upgrade_lock", None)):
+        return False
     user = seat0_user(uid_range(os.path.join(args.etc, "login.defs")))
     host = user or seat0_greeter()
     if not host:

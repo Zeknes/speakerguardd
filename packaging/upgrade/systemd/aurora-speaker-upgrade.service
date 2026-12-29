@@ -7,6 +7,7 @@ Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/packaging/
 # or aurora-stage2-commit.service while a restore image fetch runs.
 DefaultDependencies=no
 After=basic.target local-fs.target sound.target network.target
+After=speakerguardd-provision.service speakerguardd-v2-provision.service
 Before=shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/proc/device-tree/compatible

@@ -2390,3 +2390,79 @@ class OotbFirstbootAndRetry(unittest.TestCase):
                 self.assertTrue(os.path.exists(retry_path))
 
 
+
+
+class SameSessionRetryAndPrepareLock(unittest.TestCase):
+    """Self-check exit 2 (cannot-run) retries in the same session, and
+    prepare_locked() serializes speaker preparation without blocking v2 restart."""
+
+    def test_selfcheck_cannot_run_is_retried_in_same_session(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            def fake_run(argv, **kw):
+                if "--help" in argv:
+                    return mock.Mock(returncode=0, stdout="verify --before-start", stderr="")
+                js = argv[argv.index("--json") + 1]
+                with open(js, "w") as f:
+                    json.dump({"steps": [{"name": "graph", "result": "cannot-run",
+                                          "detail": "pw-top could not read the speaker graph (exit 255)"}]}, f)
+                return mock.Mock(returncode=2, stdout="", stderr="")
+
+            a = types.SimpleNamespace(scratch=d, at_boot=True, seat_pending=os.path.join(d, "seat-pending"))
+            with mock.patch.object(up, "tool", lambda n: n), \
+                    mock.patch.object(up, "run", fake_run), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "say"):
+                with self.assertRaises(up.GraphUnsteady) as ctx:
+                    up.selfcheck(a, mode=None)
+            self.assertIn("pw-top could not read the speaker graph", str(ctx.exception))
+            self.assertIsInstance(ctx.exception, up.Retry)
+            with mock.patch.object(up, "floor_notice"):
+                up.unsteady_notice(a, "dual", ctx.exception)
+            self.assertTrue(ctx.exception.again)
+
+            with mock.patch.object(up, "tool", lambda n: n), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "say"):
+                with self.assertRaises(up.GraphUnsteady) as live_ctx:
+                    up.selfcheck_live(a, sleep=lambda _: None)
+            self.assertIn("pw-top could not read the speaker graph", str(live_ctx.exception))
+
+    def test_prepare_locked_sets_env_for_direct_children_and_releases_on_exit(self):
+        import fcntl
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            lp = os.path.join(d, "prepare.lock")
+            a = types.SimpleNamespace(prepare_lock=lp)
+            seen_env = []
+
+            def fake_run(argv, **kw):
+                seen_env.append(kw.get("env", {}).get(up.PREPARE_LOCK_ENV))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(up, "run", fake_run):
+                with up.prepare_locked(a):
+                    # Lock must be held exclusively while inside the block
+                    fd = os.open(lp, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                    up.run_v2(["speakerguardd-provision", "run"])
+                # Lock must be released after exiting the block
+                fd = os.open(lp, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                up.run_v2(["speakerguardd-provision", "run"])
+            self.assertEqual(seen_env, [str(os.getpid()), None])

@@ -32,7 +32,8 @@ class UpgradeUnit(unittest.TestCase):
             if key in ("After", "Wants", "Requires", "BindsTo"):
                 self.assertNotIn("network-online.target", value.split())
                 self.assertNotIn("NetworkManager-wait-online.service", value.split())
-        self.assertTrue({"basic.target", "sound.target", "local-fs.target", "network.target"} <= after)
+        self.assertTrue({"basic.target", "sound.target", "local-fs.target", "network.target",
+                         "speakerguardd-provision.service", "speakerguardd-v2-provision.service"} <= after)
         self.assertIn("DefaultDependencies=no", lines)
         self.assertIn("Before=shutdown.target", lines)
         self.assertIn("WantedBy=multi-user.target", lines)
