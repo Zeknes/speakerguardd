@@ -870,8 +870,8 @@ def read_v2_uid(conf=None):
     return None
 
 
-def _user_pipewire_state(uid):
-    """Query `uid`'s user systemd manager for `pipewire.service`'s ActiveState,
+def _user_unit_state(uid, unit):
+    """Query `uid`'s user systemd manager for `unit`'s ActiveState,
     or None when the user has no running user bus or the query fails.
 
     Uses setpriv directly on the user's own bus rather than
@@ -896,7 +896,7 @@ def _user_pipewire_state(uid):
     }
     cmd = [
         "setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--",
-        "systemctl", "--user", "show", "--property=ActiveState", "--value", "pipewire.service",
+        "systemctl", "--user", "show", "--property=ActiveState", "--value", unit,
     ]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env, stdin=subprocess.DEVNULL)
@@ -905,6 +905,16 @@ def _user_pipewire_state(uid):
     if r.returncode != 0:
         return None
     return (r.stdout or "").strip() or None
+
+
+def _user_pipewire_state(uid):
+    """Query `uid`'s user systemd manager for `pipewire.service`'s ActiveState."""
+    return _user_unit_state(uid, "pipewire.service")
+
+
+def _user_pipewire_socket_state(uid):
+    """Query `uid`'s user systemd manager for `pipewire.socket`'s ActiveState."""
+    return _user_unit_state(uid, "pipewire.socket")
 
 
 def session_pipewire_running(uid):
@@ -919,12 +929,15 @@ def session_pipewire_running(uid):
 
 
 def session_pipewire_waiting(uid):
-    """Whether `uid` has a running user systemd manager whose `pipewire.service`
-    has not started yet (inactive/failed/deactivating, e.g. held behind
-    `speakerguardd-graph.service` even though `pipewire.socket` already created
-    `/run/user/<uid>/pipewire-0`)."""
+    """Whether `uid` has a running user systemd manager whose `pipewire.socket`
+    is active (listening) while `pipewire.service` has not started yet (e.g.
+    held behind `speakerguardd-graph.service`). A stopped `pipewire.socket`
+    returns False so the caller runs `session_start()` instead of waiting on
+    a dead socket."""
     state = _user_pipewire_state(uid)
-    return state is not None and state not in ("active", "activating")
+    if state is None or state in ("active", "activating"):
+        return False
+    return _user_pipewire_socket_state(uid) == "active"
 
 
 def wait_session_pipewire(uid, limit=SESSION_APPEAR_WAIT_S, sleep=time.sleep, clock=time.monotonic):

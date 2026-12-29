@@ -2277,20 +2277,31 @@ class OotbFirstbootAndRetry(unittest.TestCase):
 
         # pipewire.socket creates /run/user/<uid>/pipewire-0 before
         # pipewire.service starts: session_pipewire_running() must be False
-        # and session_pipewire_waiting() True while pipewire.service is inactive.
+        # and session_pipewire_waiting() True ONLY while pipewire.service is
+        # inactive AND pipewire.socket is active (listening).
         with mock.patch.object(up, "_user_pipewire_state", return_value="inactive"), \
+                mock.patch.object(up, "_user_pipewire_socket_state", return_value="active"), \
                 mock.patch.object(os.path, "exists", return_value=True):
             self.assertFalse(up.session_pipewire_running(1000))
             self.assertTrue(up.session_pipewire_waiting(1000))
+        for sock_state in ("inactive", "failed", None):
+            with mock.patch.object(up, "_user_pipewire_state", return_value="inactive"), \
+                    mock.patch.object(up, "_user_pipewire_socket_state", return_value=sock_state), \
+                    mock.patch.object(os.path, "exists", return_value=True):
+                self.assertFalse(up.session_pipewire_running(1000))
+                self.assertFalse(up.session_pipewire_waiting(1000), f"socket={sock_state}")
         with mock.patch.object(up, "_user_pipewire_state", return_value="activating"), \
+                mock.patch.object(up, "_user_pipewire_socket_state", return_value="active"), \
                 mock.patch.object(os.path, "exists", return_value=True):
             self.assertFalse(up.session_pipewire_running(1000))
             self.assertFalse(up.session_pipewire_waiting(1000))
         with mock.patch.object(up, "_user_pipewire_state", return_value="active"), \
+                mock.patch.object(up, "_user_pipewire_socket_state", return_value="active"), \
                 mock.patch.object(os.path, "exists", return_value=True):
             self.assertTrue(up.session_pipewire_running(1000))
             self.assertFalse(up.session_pipewire_waiting(1000))
-        with mock.patch.object(up, "_user_pipewire_state", return_value=None):
+        with mock.patch.object(up, "_user_pipewire_state", return_value=None), \
+                mock.patch.object(up, "_user_pipewire_socket_state", return_value="active"):
             self.assertFalse(up.session_pipewire_running(1000))
             self.assertFalse(up.session_pipewire_waiting(1000))
 
@@ -2338,6 +2349,7 @@ class OotbFirstbootAndRetry(unittest.TestCase):
                 mock.patch.object(up, "older_stop"),
                 mock.patch.object(up, "provision"),
                 mock.patch.object(up, "_user_pipewire_state", return_value="inactive"),
+                mock.patch.object(up, "_user_pipewire_socket_state", return_value="active"),
                 mock.patch.object(up, "session_stop", lambda: stopped.append(1)),
                 mock.patch.object(up, "interface_set"),
                 mock.patch.object(up, "selfcheck", lambda _a, mode=None, **kw: sc_calls.append(kw) or False),
