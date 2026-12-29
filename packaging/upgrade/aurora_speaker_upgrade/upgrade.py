@@ -1428,15 +1428,23 @@ def wait_v2(played, wait=GRANT_WAIT_S):
 
 # --- commands ----------------------------------------------------------------
 
+LOCK_RETRIES = 3
+LOCK_RETRY_DELAY_S = 0.01
+
+
 @contextlib.contextmanager
-def locked():
+def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep):
     global _upgrade_lock_depth
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        raise Retry("another aurora-speaker-upgrade is running") from None
+    for attempt in range(retries + 1):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if attempt >= retries:
+                os.close(fd)
+                raise Retry("another aurora-speaker-upgrade is running") from None
+            sleep(delay)
     _upgrade_lock_depth += 1
     try:
         yield

@@ -4919,6 +4919,45 @@ class ProvisionUpgradeOverlapTest(Base):
                 prov.locked_handover(a, self.p, ME.pw_name, True)
         self.assertNotIn(["systemctl", "restart", "--no-block", "speakerguardd-v2.service"], calls)
 
+    def test_cmd_seat_starts_limit_after_upgrade_wait(self):
+        a = self.args("seat")
+        a.seat_state = os.path.join(self.t, "seat0")
+        with open(a.seat_state, "w") as f:
+            f.write("ACTIVE=c1\n")
+        now = [100.0]
+        seen_limits = []
+        rounds = []
+
+        def fake_wait(p, lock_path=None):
+            # Simulate waiting 34 s for aurora-speaker-upgrade (> SEAT_LIMIT_S = 30 s)
+            now[0] += 34.0
+            return True
+
+        def fake_seat_round(args, p):
+            rounds.append(now[0])
+            return False
+
+        def fake_seat_changed(path, seen, limit):
+            seen_limits.append(limit)
+            return False
+
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov, "wait_for_upgrade", fake_wait)
+        self.patch(prov, "seat_round", fake_seat_round)
+        self.patch(prov, "seat_changed", fake_seat_changed)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(len(rounds), 1)
+        # Deadline must be computed AFTER wait_for_upgrade (134 + 30 = 164), not before (130)
+        self.assertEqual(seen_limits, [134.0 + prov.SEAT_LIMIT_S])
+
+        # When wait_for_upgrade times out (False), cmd_seat returns 0 without calling seat_round
+        rounds.clear()
+        seen_limits.clear()
+        self.patch(prov, "wait_for_upgrade", lambda p, lock_path=None: False)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(rounds, [])
+        self.assertEqual(seen_limits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

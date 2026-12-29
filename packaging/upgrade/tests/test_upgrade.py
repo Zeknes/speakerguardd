@@ -2466,3 +2466,37 @@ class SameSessionRetryAndPrepareLock(unittest.TestCase):
                     os.close(fd)
                 up.run_v2(["speakerguardd-provision", "run"])
             self.assertEqual(seen_env, [str(os.getpid()), None])
+
+    def test_locked_retries_brief_contention_and_raises_when_held(self):
+        import fcntl
+        import tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            lp = os.path.join(d, "upgrade.lock")
+            fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                sleeps = []
+
+                def release_on_first_sleep(dt):
+                    sleeps.append(dt)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+                with mock.patch.object(up, "LOCK", lp):
+                    with up.locked(retries=3, delay=0.01, sleep=release_on_first_sleep):
+                        self.assertEqual(up._upgrade_lock_depth, 1)
+                    self.assertEqual(up._upgrade_lock_depth, 0)
+                    self.assertEqual(sleeps, [0.01])
+
+                    # Held across all retries still raises Retry
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    sleeps2 = []
+                    with self.assertRaises(up.Retry) as ctx:
+                        with up.locked(retries=2, delay=0.01, sleep=lambda dt: sleeps2.append(dt)):
+                            pass
+                    self.assertIn("another aurora-speaker-upgrade is running", str(ctx.exception))
+                    self.assertEqual(sleeps2, [0.01, 0.01])
+            finally:
+                os.close(fd)

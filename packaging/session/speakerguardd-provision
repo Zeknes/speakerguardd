@@ -2774,6 +2774,8 @@ def cmd_seat(args, p):
         if provisioned == pinned and seat0_user(uid_range(os.path.join(args.etc, "login.defs"))) == pinned:
             refresh_seat_session(p, pinned, getattr(args, "graph_unit", None))
         return 0
+    if not wait_for_upgrade(p, getattr(args, "upgrade_lock", None)):
+        return 0
     path = getattr(args, "seat_state", SEAT_STATE)
     moves = 0
     limit = time.monotonic() + SEAT_LIMIT_S
