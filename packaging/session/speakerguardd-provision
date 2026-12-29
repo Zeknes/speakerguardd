@@ -1897,7 +1897,10 @@ def wait_switch_test(p, limit):
 
 
 HANDOVER_WAIT_S = 5.0
-PREPARING_WAIT_S = 30.0
+PREPARING_WAIT_S = 3.0
+# Cooldown after a login's shared desktop wait budget expires so a restarted
+# aurora-speaker-upgrade PID in the same login cannot reset the wait clock.
+SHARED_WAIT_COOLDOWN_S = 120.0
 
 
 def _pid_alive(pid):
@@ -1922,31 +1925,40 @@ def read_preparing(p):
         return None
     if pid <= 0 or not _pid_alive(pid):
         return None
-    if kv.get("stage") == "wait-network":
-        return None
     return kv
 
 
-def _shared_wait_deadline(p, uid, pid, limit):
-    """One shared monotonic deadline for wait_preparing() and cmd_wait_ready()
-    for a given preparation pid, so both waits together never exceed `limit`."""
+def _existing_wait_deadline(p, uid):
+    """Return the active shared monotonic deadline for `uid` within its
+    cooldown window, or None if no recent first-boot wait started."""
+    udir = os.path.join(p.run_user, str(uid))
+    path = os.path.join(udir, "speakerguardd-wait-deadline")
+    try:
+        with open(path) as f:
+            parts = f.read().split()
+        saved = float(parts[-1]) if parts else None
+    except (OSError, ValueError):
+        return None
+    if saved is None or time.monotonic() - saved >= SHARED_WAIT_COOLDOWN_S:
+        return None
+    return saved
+
+
+def _shared_wait_deadline(p, uid, limit):
+    """One shared monotonic deadline for wait_preparing(), wait_handover(),
+    and cmd_wait_ready() across a single first-boot login, even if
+    aurora-speaker-upgrade restarts with a new PID while switching."""
     now = time.monotonic()
     default = now + limit
     udir = os.path.join(p.run_user, str(uid))
     if not os.path.isdir(udir):
         return default
+    saved = _existing_wait_deadline(p, uid)
+    if saved is not None:
+        return min(saved, default)
     path = os.path.join(udir, "speakerguardd-wait-deadline")
     try:
-        with open(path) as f:
-            parts = f.read().split()
-        if len(parts) == 2 and parts[0] == str(pid):
-            saved = float(parts[1])
-            if saved <= default:
-                return saved
-    except (OSError, ValueError):
-        pass
-    try:
-        write_atomic(path, f"{pid} {default:.6f}\n", mode=0o600)
+        write_atomic(path, f"{default:.6f}\n", mode=0o600)
     except OSError:
         pass
     return default
@@ -1983,7 +1995,7 @@ def wait_preparing(p, limit=PREPARING_WAIT_S, etc="/etc"):
         return
     log("speaker protection is being prepared at first boot: holding PipeWire briefly so it starts with the speaker graph")
     t0 = time.monotonic()
-    deadline = _shared_wait_deadline(p, uid, st.get("pid", ""), limit)
+    deadline = _shared_wait_deadline(p, uid, limit)
     while True:
         st = read_preparing(p)
         if st is None:
@@ -2039,8 +2051,12 @@ def wait_handover(p, limit=HANDOVER_WAIT_S):
     if me is None or me.pw_uid != os.getuid() or (pinned and pinned != me.pw_name):
         return
     t0 = time.monotonic()
+    deadline = t0 + limit
+    shared = _existing_wait_deadline(p, uid)
+    if shared is not None:
+        deadline = min(deadline, shared)
     while not moved():
-        if time.monotonic() - t0 >= limit:
+        if time.monotonic() >= deadline:
             try:
                 write_atomic(late_session(uid), "")
             except OSError as e:
@@ -3065,16 +3081,17 @@ def cmd_preparing_off(args, p):
 def cmd_wait_ready(args, p):
     """User-session pre-desktop wait (speakerguardd-ready.service): only for
     a regular user while aurora-speaker-upgrade is actively preparing on an
-    online first boot, bounded at --timeout (30 s). Never delays greeters or
-    setup wizards, and never fails login."""
+    online first boot, sharing one bounded wait budget (PREPARING_WAIT_S) with
+    wait_preparing() and wait_handover(). Never delays greeters or setup
+    wizards, and never fails login."""
     uid = os.getuid()
     if not _is_regular_uid(uid, args.etc):
         return 0
-    limit = max(0.0, float(args.timeout))
+    limit = min(PREPARING_WAIT_S, max(0.0, float(args.timeout)))
     st = read_preparing(p)
     if st is None:
         return 0
-    deadline = _shared_wait_deadline(p, uid, st.get("pid", ""), limit)
+    deadline = _shared_wait_deadline(p, uid, limit)
     announced = False
     while True:
         if read_preparing(p) is None:
@@ -3087,12 +3104,12 @@ def cmd_wait_ready(args, p):
             return 0
         time.sleep(0.1)
     # If the switch succeeded for this user, give WirePlumber/session helper a
-    # brief moment (up to 2 s) so sgv2.voicing.<m> is already the default sink
-    # when the desktop paints.
+    # brief moment within the same shared budget so sgv2.voicing.<m> is already
+    # the default sink when the desktop paints.
     conf = read_kv(p.conf)
     if read_kv(p.graph_state).get("result") == "pass" and conf.get("SGV2_UID") == str(uid) and conf.get("SGV2_MACHINE"):
         voicing = f"sgv2.voicing.{conf['SGV2_MACHINE']}"
-        end = min(t0 + limit, time.monotonic() + 2.0)
+        end = min(deadline, time.monotonic() + 2.0)
         while time.monotonic() < end:
             try:
                 r = subprocess.run(["pw-metadata", "-n", "default", "0", "default.audio.sink"],

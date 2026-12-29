@@ -117,9 +117,10 @@ and live pilot verification complete during setup; when the new user logs in,
 `handover` moves ownership before their PipeWire starts so their audio
 session starts once with the finished speaker graph and never restarts. If
 the user finishes setup while an online first-boot switch is still running,
-`speakerguardd-graph.service` and `speakerguardd-ready.service` wait up to
-30 s (`Preparing speakers...`) so speakers are owned by speakerguardd v2 and
-set as the default output before the desktop is shown.
+`speakerguardd-graph.service` and `speakerguardd-ready.service` share one
+3 s wait budget (`Preparing speakers...`) so the desktop opens promptly while
+speakers finish switching in the background and become active under
+speakerguardd v2 in the same session.
 
 Real-time priority for PipeWire's speaker loop (`sgv2-speakers`), WirePlumber,
 and `speakerguardd-session` is granted directly via systemd resource limits

@@ -4484,6 +4484,7 @@ class Units(unittest.TestCase):
         self.assertIn("ConditionPathExists=/run/speakerguardd-graph/preparing.state", ready)
         self.assertIn("Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pre.target", ready)
         self.assertIn("WantedBy=graphical-session-pre.target", ready)
+        self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision wait-ready --timeout 3", ready)
         # systemd waits for After= even when the condition then skips the unit:
         # an order after the audio units would hold every desktop for them.
         self.assertIn("Wants=pipewire.service", ready)
@@ -4757,29 +4758,58 @@ class OotbFirstbootTests(Base):
         prov.wait_preparing(self.p, limit=5.0)
         self.assertEqual(len(naps2), 2)
 
-    def test_wait_preparing_and_wait_ready_share_one_deadline_and_skip_wait_network(self):
+    def test_wait_preparing_and_wait_ready_share_one_deadline(self):
         os.makedirs(self.p.graph, exist_ok=True)
         os.makedirs(os.path.join(self.p.run_user, str(os.getuid())), exist_ok=True)
         self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
-        # stage=wait-network is ignored by both waits (offline first boot).
-        prov.write_atomic(self.p.upgrade_preparing, f"stage=wait-network\npid={os.getpid()}\n")
         now = [100.0]
         def fake_sleep(dt):
             now[0] += dt
         self.patch(prov.time, "monotonic", lambda: now[0])
         self.patch(prov.time, "sleep", fake_sleep)
-        prov.wait_preparing(self.p, limit=30.0)
-        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=30.0), self.p), 0)
-        self.assertEqual(now[0], 100.0)
+        self.assertEqual(prov.PREPARING_WAIT_S, 3.0)
         # Active stage=fetch: running wait_preparing() and cmd_wait_ready() back
-        # to back for the same preparation pid shares one 30 s budget (not 60 s).
+        # to back shares one 3 s budget, even if aurora-speaker-upgrade restarts
+        # with a new PID or an older unit passes --timeout 30.
         prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
-        prov.wait_preparing(self.p, limit=30.0)
+        prov.wait_preparing(self.p)
         after_wait = now[0]
-        self.assertGreaterEqual(after_wait, 130.0)
-        self.assertLessEqual(after_wait, 130.2)
+        self.assertGreaterEqual(after_wait, 103.0)
+        self.assertLessEqual(after_wait, 103.2)
+        # Simulate a restarted aurora-speaker-upgrade PID (init pid 1 is alive).
+        prov.write_atomic(self.p.upgrade_preparing, "stage=compile\npid=1\n")
         self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=30.0), self.p), 0)
         self.assertEqual(now[0], after_wait)
+        # Also verify wait_handover() does not add another 5 s on top of the
+        # expired shared budget when preparing ran in this login.
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, "SGV2_UID=99999\nSGV2_USER=other\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=other\n")
+        self.patch(prov, "_seat0_active_session", lambda: (ME.pw_name, "user", 1))
+        self.patch(prov, "late_session", lambda uid: os.path.join(self.p.root, "late"))
+        prov.wait_handover(self.p)
+        self.assertEqual(now[0], after_wait)
+
+    def test_wait_ready_default_sink_poll_stays_inside_shared_deadline(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(os.path.join(self.p.run_user, str(os.getuid())), exist_ok=True)
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        now = [200.0]
+        def fake_sleep(dt):
+            now[0] += dt
+            if now[0] >= 202.5:
+                prov.unlink(self.p.upgrade_preparing)
+                prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\nSGV2_MACHINE=j615\n")
+                prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\n")
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov.time, "sleep", fake_sleep)
+        self.patch(prov.subprocess, "run", lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": ""})())
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=compile\npid={os.getpid()}\n")
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=3.0), self.p), 0)
+        # Remaining shared budget was 0.5 s, so the pw-metadata poll must stop
+        # at 203.0 s instead of adding another 2.0 s (204.5 s).
+        self.assertLessEqual(now[0], 203.2)
 
 
 class ProvisionUpgradeOverlapTest(Base):

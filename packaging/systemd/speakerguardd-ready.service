@@ -17,8 +17,8 @@ Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pr
 
 [Service]
 Type=oneshot
-ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision wait-ready --timeout 30
-TimeoutStartSec=35
+ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision wait-ready --timeout 3
+TimeoutStartSec=8
 
 [Install]
 WantedBy=graphical-session-pre.target
