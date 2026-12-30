@@ -58,7 +58,6 @@ pub const PROVED_SPEAKER_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
 pub const fn is_proved_speaker_rate(rate: u32) -> bool {
     matches!(rate, 44_100 | 48_000 | 88_200 | 96_000)
 }
-
 /// Attenuation applied when the unit cannot protect from valid parameters:
 /// missing or invalid essential parameters, a channel-count mismatch, or a
 /// metering failure. This is the spp3 behaviour; lsm2's is TODO(SPEC).

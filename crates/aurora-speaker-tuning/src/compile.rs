@@ -84,7 +84,7 @@ use crate::names::{SCOPE_GLOBAL, SCOPE_PART};
 use crate::strip::PropValue;
 use crate::tuning::{Tuning, UnitKind};
 use sgv2_core::blob::{build_for, machine_field, Pod, MACHINE_LEN};
-use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS};
+use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS, QUALIFIED_SPEAKER_RATE};
 
 /// `Thermal State Override` (spp3 property 64007) value of the cold start
 /// state the specification defines (zero rises over ambient).
@@ -243,6 +243,7 @@ fn bad(message: impl Into<String>) -> Error {
 }
 
 fn sample_rate(t: &Tuning) -> Result<u32> {
+    // One source suffices, but a malformed value must not look absent.
     let from_db = t
         .selection
         .sample_rate
@@ -256,8 +257,8 @@ fn sample_rate(t: &Tuning) -> Result<u32> {
         .transpose()?;
     let rate = match (from_db, from_fs) {
         (Some(a), Some(b)) if a != b => return Err(bad(format!("database sample rate {a} disagrees with fs {b}"))),
-        (Some(a), _) | (None, Some(a)) if a > 0 => a,
-        _ => return Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => return Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
     };
     if !sgv2_core::is_proved_speaker_rate(rate) {
         return Err(bad(format!("sample rate {rate} Hz is not qualified for speaker protection")));
@@ -1463,10 +1464,9 @@ fn pressure_response(t: &Tuning, c: usize, diags: &mut Diagnostics) -> Option<[f
 fn compile_atsp(t: &Tuning, b: &Bound, target_rate: Option<u32>) -> Result<Compiled> {
     let n = channels(t)?;
     let (_source_rate, rate) = resolve_rate(t, target_rate)?;
-    if rate != sgv2_core::QUALIFIED_SPEAKER_RATE {
+    if rate != QUALIFIED_SPEAKER_RATE {
         return Err(bad(format!(
-            "atsp stays locked to {} Hz (hardware is 48 kHz only and SPEC-ATSP Float32 dezipper is qualified at 48 kHz)",
-            sgv2_core::QUALIFIED_SPEAKER_RATE
+            "atsp stays locked to {QUALIFIED_SPEAKER_RATE} Hz (hardware is 48 kHz only and SPEC-ATSP Float32 dezipper is qualified at 48 kHz)"
         )));
     }
     // A graph without a reblocker runs the unit on the host's block: 0.
