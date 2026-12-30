@@ -64,9 +64,7 @@ fn norm_stage() -> Stage {
         channels: Some(2),
         bypass: false,
         preset_name: Some("synthetic".into()),
-        state: Some(ParamState {
-            sections: vec![ParamSection { scope: 0, element: 0, params }],
-        }),
+        state: Some(ParamState { sections: vec![ParamSection { scope: 0, element: 0, params }] }),
         preset_extra_keys: Vec::new(),
         preset_extra: Default::default(),
         strip_properties: Vec::new(),
@@ -111,15 +109,8 @@ fn proof_norm_bs1770_k_weighting_and_gain_across_rates() {
     let freqs = [40.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0, 16000.0];
 
     let p48 = norm::compile(&st, 48_000.0, &mut Diagnostics::default()).unwrap().unwrap();
-    let ref_resp: Vec<f64> = freqs
-        .iter()
-        .map(|&f| {
-            p48.sos[..p48.sections]
-                .iter()
-                .map(|&s| biquad_mag_db(s, f, 48_000.0))
-                .sum()
-        })
-        .collect();
+    let ref_resp: Vec<f64> =
+        freqs.iter().map(|&f| p48.sos[..p48.sections].iter().map(|&s| biquad_mag_db(s, f, 48_000.0)).sum()).collect();
 
     // Unproved rates stay locked out
     for &bad in &[32_000.0, 176_400.0, 192_000.0] {

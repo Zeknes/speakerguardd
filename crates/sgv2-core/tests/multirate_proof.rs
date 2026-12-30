@@ -178,8 +178,8 @@ fn lsm2_params(rate: u32) -> lsm2::Params {
         low_rail_power_ratio: 1.0,
         ..lsm2::Params::default()
     };
-    for c in 0..2 {
-        p.ch[c] = lsm2::ChannelParams {
+    for (c, ch) in p.ch.iter_mut().enumerate().take(2) {
+        *ch = lsm2::ChannelParams {
             source: c as u32,
             volts_full_scale: 8.0,
             parasitic_resistance: 0.2,
@@ -335,11 +335,7 @@ fn proof_spp3_thermal_pilot_and_response_across_rates() {
             let d_soak_rms = rms - ref_soak_rms;
             let d_soak_t = t_vc - ref_soak_temp;
             let d_cl_t = cl_t - ref_cl_temp;
-            let max_fr_diff = fr
-                .iter()
-                .zip(&ref_fr)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
+            let max_fr_diff = fr.iter().zip(&ref_fr).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
             println!(
                 "  {rate} Hz: soak_rms={rms:.3} dBFS (d={d_soak_rms:+.3} dB), T_vc={t_vc:.2} C (d={d_soak_t:+.2} C), CL_pilot={cl_t:.2} C (d={d_cl_t:+.2} C), max_FR_delta={max_fr_diff:.4} dB"
             );
@@ -422,11 +418,7 @@ fn proof_lsm2_thermal_power_excursion_and_response_across_rates() {
             let d_soak_rms = rms - ref_soak_rms;
             let d_soak_t = t_vc - ref_soak_temp;
             let d_exc_rms = exc_rms - ref_exc_rms;
-            let max_fr_diff = fr
-                .iter()
-                .zip(&ref_fr)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
+            let max_fr_diff = fr.iter().zip(&ref_fr).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
             println!(
                 "  {rate} Hz: soak_rms={rms:.3} dBFS (d={d_soak_rms:+.3} dB), T_vc={t_vc:.2} C (d={d_soak_t:+.2} C), pk={pk:.4}; exc_rms={exc_rms:.3} dBFS (d={d_exc_rms:+.3} dB), X={x_mm:.4} mm; max_FR_delta={max_fr_diff:.4} dB"
             );
@@ -458,7 +450,9 @@ fn proof_atsp_48k_baseline_and_dezipper_drift_documented() {
         if rate == 48_000 {
             ref_rms = rms;
             ref_temp = t_vc;
-            println!("  48000 Hz [QUALIFIED]: soak_rms={rms:.3} dBFS, T_vc={t_vc:.2} C (lim 85 C, hard 90 C), pk={pk:.4}");
+            println!(
+                "  48000 Hz [QUALIFIED]: soak_rms={rms:.3} dBFS, T_vc={t_vc:.2} C (lim 85 C, hard 90 C), pk={pk:.4}"
+            );
         } else {
             let d_rms = rms - ref_rms;
             let d_t = t_vc - ref_temp;

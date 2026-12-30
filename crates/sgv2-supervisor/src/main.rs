@@ -1474,8 +1474,11 @@ mod linux {
         // whether the amps play (told to the plugin every tick)
         let mut running_since: Option<u64> = None;
         let mut amps_playing = false;
-        let settle_frames =
-            if header.sample_rate > sgv2_core::QUALIFIED_SPEAKER_RATE { AMPS_SETTLE_FRAMES * 2 } else { AMPS_SETTLE_FRAMES };
+        let settle_frames = if header.sample_rate > sgv2_core::QUALIFIED_SPEAKER_RATE {
+            AMPS_SETTLE_FRAMES * 2
+        } else {
+            AMPS_SETTLE_FRAMES
+        };
         let settle_ns = settle_frames * 1_000_000_000 / u64::from(header.sample_rate.max(1));
         let mut wakes_seen = engine.0.header().wakes.load(Ordering::Acquire);
         // the sense binding offered, and what the plugin last said about it

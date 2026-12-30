@@ -148,7 +148,7 @@ fn weighting(fs: f64) -> Vec<[f64; 5]> {
         ];
     }
     // Stage 1: acoustic head-model high-shelf (ITU-R BS.1770-4 / De Man).
-    const F0_SHELF: f64 = 1681.974_450_955_533;
+    const F0_SHELF: f64 = 1_681.974_450_955_533;
     const G_SHELF_DB: f64 = 3.999_843_853_973_347;
     const Q_SHELF: f64 = 0.707_175_236_955_419_6;
     let vh = 10.0_f64.powf(G_SHELF_DB / 20.0);
@@ -171,13 +171,8 @@ fn weighting(fs: f64) -> Vec<[f64; 5]> {
     let k2_ref = (PI * F0_HP / SUPPORTED_FS).tan();
     let a0_ref = 1.0 + k2_ref / Q_HP + k2_ref * k2_ref;
     let scale = a0_ref / a0_2;
-    let s2 = [
-        f(scale),
-        f(-2.0 * scale),
-        f(scale),
-        f(2.0 * (k2 * k2 - 1.0) / a0_2),
-        f((1.0 - k2 / Q_HP + k2 * k2) / a0_2),
-    ];
+    let s2 =
+        [f(scale), f(-2.0 * scale), f(scale), f(2.0 * (k2 * k2 - 1.0) / a0_2), f((1.0 - k2 / Q_HP + k2 * k2) / a0_2)];
     vec![s1, s2]
 }
 
