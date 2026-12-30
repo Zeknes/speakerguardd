@@ -225,13 +225,16 @@ pub fn load_unit(
         return (AnyUnit::Placeholder(placeholder::Unit::new(p)), None, 0);
     }
     let fail = |e| (AnyUnit::FailSafe(FailSafe::new(UnitKind::Spp3, Health::NO_PARAMS)), Some(e), 0);
+    if !rate.is_finite() || rate.fract() != 0.0 || !sgv2_core::is_proved_speaker_rate(rate as u32) {
+        return fail(LoadError::Rate);
+    }
     let Some(bytes) = blob else { return fail(LoadError::Read) };
     let Ok((h, _)) = sgv2_core::blob::Header::parse(bytes) else { return fail(LoadError::Blob) };
     let Ok(engine_crc) = sgv2_core::blob::engine_crc(bytes) else { return fail(LoadError::Blob) };
     if h.channels as usize != channels || h.sense_channels as usize != sense {
         return fail(LoadError::Geometry);
     }
-    if (h.sample_rate as f64 - rate).abs() > 0.5 {
+    if h.sample_rate != rate as u32 {
         // A rate change re-initialises from parameters made for that rate
         // (no in-place migration); a blob for another rate is unusable.
         return fail(LoadError::Rate);
@@ -342,7 +345,10 @@ unsafe extern "C" fn instantiate(
     // keep khugepaged from stalling the data thread (see thp)
     thp::disable_for_host();
     let blob = std::fs::read(&blob_path).ok();
-    let (mut unit, _err, mut params_crc) = load_unit(blob.as_deref(), rate, channels, sense, role);
+    let (mut unit, err, mut params_crc) = load_unit(blob.as_deref(), rate, channels, sense, role);
+    if err == Some(LoadError::Rate) {
+        return core::ptr::null_mut();
+    }
     let pre = match load_prestage(blob.as_deref(), rate, channels, &unit) {
         Some(p) => p,
         None => {
