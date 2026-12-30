@@ -304,6 +304,36 @@ def interface(args):
 FLOOR = "no speaker daemon runs, the kernel's own limit holds the speakers"
 
 
+def _caller_unit(cgroup_path="/proc/self/cgroup"):
+    """Best-effort systemd service name of this process from /proc/self/cgroup,
+    or None outside a service cgroup."""
+    try:
+        with open(cgroup_path) as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"/([^/\s]+\.service)(?:$|/)", text)
+    return m.group(1) if m else None
+
+
+def _seat_pending_allowed(args):
+    """The seat-pending bypass admits ONLY the seat follower
+    (speakerguardd[-v2]-seat.service) so a seat0 login can retry
+    aurora-speaker-upgrade. Provisioning and selfcheck units share
+    `ExecCondition=speakerguardd-gate prepare` across distro packages, so they
+    must never bypass the gate via seat-pending and race aurora-speaker-upgrade."""
+    if getattr(args, "cmd", "v2") != "prepare":
+        return False
+    if not upgrade_seat_pending(getattr(args, "seat_pending", None)):
+        return False
+    unit = getattr(args, "caller_unit", None)
+    if unit is None:
+        unit = _caller_unit()
+    if unit and unit.startswith("speakerguardd") and not unit.endswith("-seat.service"):
+        return False
+    return True
+
+
 def decide(args):
     """(v2 runs, reason). Whenever v2 does not run, nothing does."""
     setting = upgrade_setting(getattr(args, "setting", None))
@@ -345,10 +375,10 @@ def _decide(args):
         return False, (why_not or f"{board} is gated") + f"; no speaker card: {FLOOR}"
     if iface == "legacy":
         return False, f"{board} is gated for v2, but this kernel has no \"{CONTROL}\" control on {card}: {FLOOR}"
-    if why_not and not (getattr(args, "cmd", "v2") == "prepare" and missing_tuning
-                        and upgrade_seat_pending(getattr(args, "seat_pending", None))):
+    seat_pending_ok = _seat_pending_allowed(args)
+    if why_not and not (seat_pending_ok and missing_tuning):
         return False, f"{why_not}: {FLOOR} ({card})"
-    if getattr(args, "cmd", "v2") == "prepare" and upgrade_seat_pending(getattr(args, "seat_pending", None)):
+    if seat_pending_ok:
         return True, (f"{board}: aurora-speaker-upgrade waits for the next seat0 login on {card} (no seat user "
                       "or no network at boot): "
                       "allowing seat follower to retry the switch")

@@ -191,6 +191,7 @@ REPLACED_SPEAKER_SINK = re.compile(
     r"|audio_effect\..+-(convolver|macos-dsp)"
     r"|effect_input\..+-convolver"
     r"|sgv2\.(speaker|hold|sense|protect)\..+"
+    r"|sgv2\.preparing"
 )
 
 # ALSA control ioctls (include/uapi/sound/asound.h, 64-bit)
@@ -1812,8 +1813,11 @@ class MicArray:
     then created here, once the card can be opened, with the arguments its
     PipeWire file gives; it lives until PipeWire ends, like the original."""
 
-    def __init__(self, conf, run=subprocess.run, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+    def __init__(self, conf, pipewire="pipewire", run=subprocess.run, proc_asound="/proc/asound", dev_snd="/dev/snd"):
         self.run = run
+        # PipeWire's own unit need not have its tools on PATH (NixOS).
+        self.bin = os.path.dirname(pipewire)
+        self.told = False
         self._proc_asound = proc_asound
         self._dev_snd = dev_snd
         self.ready = False
@@ -1840,10 +1844,16 @@ class MicArray:
     def _present(self):
         """Whether PipeWire has the node, None when it does not answer."""
         try:
-            r = self.run(["pw-dump", "--no-colors", "Node"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            r = self.run([os.path.join(self.bin, "pw-dump"), "--no-colors", "Node"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
             return any(((o.get("info") or {}).get("props") or {}).get("node.name") == self.name for o in json.loads(r.stdout))
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return None
+        except OSError as e:
+            if not self.told:
+                log(f"mic: cannot run pw-dump ({e}): the microphone stays off")
+                self.told = True
+        except (ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
 
     def step(self, now):
         """True once the node is there. Creates it when it is missing and
@@ -1853,7 +1863,7 @@ class MicArray:
         present = self._present()
         if present is False:
             try:
-                self.run(["pw-cli", "create-node", "adapter", "{" + self.args + " object.linger = true }"],
+                self.run([os.path.join(self.bin, "pw-cli"), "create-node", "adapter", "{" + self.args + " object.linger = true }"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -1883,7 +1893,7 @@ def mic_main(argv):
     signal.pthread_sigmask(signal.SIG_SETMASK, set())
     jack = MicJack(args.card)
     chain = MicChain([args.pipewire, "-c", args.chain])
-    array = MicArray(mic_array_conf(args.chain))
+    array = MicArray(mic_array_conf(args.chain), args.pipewire)
 
     def stop(*_):
         chain.stop()
@@ -1967,11 +1977,65 @@ def machine(args):
     return {"card": c["card"], "amps": c["amps"], "sense": c["sense"]}
 
 
+PREPARING_POLL_S = 0.5
+PREPARING_MARKERS = (
+    "/run/speakerguardd-graph/preparing.state",
+    "/run/speakerguardd-graph/retry.state",
+)
+GRAPH_STATE_PATH = "/run/speakerguardd-graph/state"
+
+
+def preparing_wanted(markers=PREPARING_MARKERS, graph_state=GRAPH_STATE_PATH):
+    """True while speaker preparation or retry is pending and no v2 speaker
+    graph has passed yet."""
+    try:
+        with open(graph_state) as f:
+            for line in f:
+                if line.strip() == "result=pass":
+                    return False
+    except OSError:
+        pass
+    return any(os.path.exists(p) for p in markers)
+
+
+def preparing_main(argv):
+    ap = argparse.ArgumentParser(prog="speakerguardd-session preparing-sink")
+    ap.add_argument("--chain", required=True)
+    ap.add_argument("--pipewire", default="pipewire")
+    ap.add_argument("--graph-state", default=GRAPH_STATE_PATH)
+    ap.add_argument("--marker", action="append", default=None)
+    args = ap.parse_args(argv)
+    markers = tuple(args.marker) if args.marker else PREPARING_MARKERS
+    signal.pthread_sigmask(signal.SIG_SETMASK, set())
+    chain = MicChain([args.pipewire, "-c", args.chain])
+
+    def stop(*_):
+        chain.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, stop)
+    if not preparing_wanted(markers, args.graph_state):
+        return 0
+    log("preparing-sink: showing 'Speakers are being prepared' while speaker setup finishes")
+    while True:
+        want = preparing_wanted(markers, args.graph_state)
+        due = chain.step(want, time.monotonic())
+        if not want:
+            log("preparing-sink: speaker preparation ended; removing placeholder sink")
+            return 0
+        timeout = PREPARING_POLL_S if due is None else min(PREPARING_POLL_S, due)
+        time.sleep(timeout)
+
+
 def main():
     if sys.argv[1:2] == ["notice"]:
         return notice_main()
     if sys.argv[1:2] == ["mic"]:
         return mic_main(sys.argv[2:])
+    if sys.argv[1:2] == ["preparing-sink"]:
+        return preparing_main(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--machine", required=True)
     ap.add_argument("--selfcheck", default="/var/lib/speakerguardd/selfcheck.json")

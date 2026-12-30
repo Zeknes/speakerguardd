@@ -43,9 +43,11 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 
@@ -58,9 +60,23 @@ log = logging.getLogger("aurora-speaker-upgrade")
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
-# How often the boot unit starts again in one boot after an unsteady graph.
-# Each try stops and starts the user's audio session, so not without end.
-UNSTEADY_TRIES = 3
+GRAPH_RUN_DIR = "/run/speakerguardd-graph"
+PREPARE_LOCK = "/run/speakerguardd-graph/prepare.lock"
+PREPARE_LOCK_ENV = "SGV2_PREPARE_LOCK_PID"
+UPGRADE_LOCK_ENV = "SGV2_UPGRADE_LOCK_PID"
+_prepare_lock_depth = 0
+_upgrade_lock_depth = 0
+RETRY_TIMER_UNIT = "aurora-speaker-upgrade-retry"
+# Progressive same-session retry delays (seconds): 30 s, 1, 2, 5, 10 minutes.
+RETRY_DELAYS_S = (30, 60, 120, 300, 600)
+# How often the boot unit tries again in one boot after an unsteady graph.
+UNSTEADY_TRIES = len(RETRY_DELAYS_S)
+# rtkit's default burst window is 20 s; wait slightly past it before restarting
+# PipeWire once on a SCHED_OTHER refusal (fallback when RLIMIT_RTPRIO is absent).
+RTKIT_BURST_WAIT_S = 22
+# How long to wait for a freshly logged-in user's PipeWire to appear after
+# speakerguardd-graph.service links the generated graph (zero-restart path).
+SESSION_APPEAR_WAIT_S = 15
 # What the boot unit tells a person who logs in on a terminal (pam_motd reads
 # /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
 # what to do. Gone after a switch, and with every reboot (/run).
@@ -258,6 +274,7 @@ def from_ipsw(identity, a, spid, known, scratch):
     except ipsw.IpswError as e:
         raise collect.CollectError(str(e)) from None
     say(f"macOS {build} restore image ({url.rsplit('/', 1)[-1]}), by ranges")
+    mark_preparing(a, "fetch")
     st = tempfile.mkdtemp(prefix="stage-", dir=scratch)
     try:
         collect.stage(vol, identity.acoustic, st)
@@ -321,6 +338,7 @@ def acquire_waiting(identity, a, wait, sleep=time.sleep, clock=time.monotonic):
         try:
             return acquire(identity, a)
         except Unreachable as e:
+            clear_preparing(a)
             if clock() + 5 > deadline:
                 raise
             if not told:
@@ -411,6 +429,9 @@ def run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
+_DEFAULT_RUN = run
+
+
 # This tool runs with umask 077 (its store is root only). speakerguardd v2's
 # own programs are written for their units' umask 022: run under 077 in the
 # same boot as a switch, provisioning made /run/speakerguardd-graph and its
@@ -420,8 +441,185 @@ def run(argv, **kw):
 V2_UMASK = 0o022
 
 
+def _v2_env(base_env=None):
+    if _prepare_lock_depth > 0 or _upgrade_lock_depth > 0:
+        env = dict(base_env or os.environ)
+        if _prepare_lock_depth > 0:
+            env[PREPARE_LOCK_ENV] = str(os.getpid())
+        if _upgrade_lock_depth > 0:
+            env[UPGRADE_LOCK_ENV] = str(os.getpid())
+        return env
+    return base_env
+
+
 def run_v2(argv, **kw):
+    env = _v2_env(kw.get("env"))
+    if env is not None:
+        kw = {**kw, "env": env}
     return run(argv, umask=V2_UMASK, **kw)
+
+
+_DEFAULT_RUN_V2 = run_v2
+_switch_seat = None
+SEAT_WATCH_POLL_S = 0.2
+SEAT_STOP_GRACE_S = 1.0
+
+
+@contextlib.contextmanager
+def _watching_seat(seat):
+    global _switch_seat
+    prev = _switch_seat
+    _switch_seat = seat
+    try:
+        yield
+    finally:
+        _switch_seat = prev
+
+
+def _seat_changed(seat):
+    return seat is not None and seat0_session() != seat
+
+
+def _sleep_watching_seat(seconds, seat, sleep=time.sleep, poll_s=SEAT_WATCH_POLL_S):
+    """Sleep up to `seconds`, raising SeatMoved promptly if seat0's session
+    changes during the wait. Custom `sleep` functions in tests keep their exact
+    call pattern."""
+    if _seat_changed(seat):
+        raise SeatMoved("seat0's session changed before retrying the speaker check")
+    if seat is None or sleep is not time.sleep:
+        sleep(seconds)
+        if _seat_changed(seat):
+            raise SeatMoved("seat0's session changed while waiting to retry the speaker check")
+        return
+    end = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        sleep(min(poll_s, left))
+        if _seat_changed(seat):
+            raise SeatMoved("seat0's session changed while waiting to retry the speaker check")
+
+
+def run_v2_watching_seat(argv, seat=None, poll_s=SEAT_WATCH_POLL_S, grace_s=SEAT_STOP_GRACE_S, **kw):
+    """run_v2(), stopping the child process group immediately when seat0's
+    active session changes (e.g. the owner signs in during selfcheck_live on
+    the setup wizard and logind transfers /dev/snd uaccess ACLs away from the
+    old session)."""
+    if _seat_changed(seat):
+        raise SeatMoved("seat0's session changed before the speaker check started")
+    if seat is None or run_v2 is not _DEFAULT_RUN_V2 or run is not _DEFAULT_RUN:
+        r = run_v2(argv, **kw)
+        if r.returncode != 0 and _seat_changed(seat):
+            raise SeatMoved("seat0's session changed during the speaker check")
+        return r
+    log.info("+ " + " ".join(argv))
+    env = _v2_env(kw.get("env"))
+    timeout = kw.get("timeout")
+    popen_kw = {k: v for k, v in kw.items() if k not in ("env", "timeout")}
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        umask=V2_UMASK,
+        start_new_session=True,
+        env=env,
+        **popen_kw,
+    )
+    out_chunks, err_chunks = [], []
+
+    def _drain(stream, chunks):
+        try:
+            chunks.append(stream.read())
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _stop_group():
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+    try:
+        while True:
+            wait_s = poll_s
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    _stop_group()
+                    raise subprocess.TimeoutExpired(argv, timeout, "".join(out_chunks), "".join(err_chunks))
+                wait_s = min(wait_s, left)
+            try:
+                proc.wait(timeout=wait_s)
+                break
+            except subprocess.TimeoutExpired:
+                if _seat_changed(seat):
+                    say("seat0's session changed during the speaker check: stopping it now to repeat in the new session")
+                    _stop_group()
+                    raise SeatMoved("seat0's session changed during the speaker check") from None
+    except BaseException:
+        if proc.poll() is None:
+            _stop_group()
+        raise
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    return subprocess.CompletedProcess(argv, proc.returncode, "".join(out_chunks), "".join(err_chunks))
+
+
+def prepare_lock_path(a):
+    explicit = getattr(a, "prepare_lock", None)
+    if isinstance(explicit, (str, os.PathLike)) and explicit:
+        return str(explicit)
+    sp = getattr(a, "seat_pending", None)
+    if isinstance(sp, (str, os.PathLike)) and sp and str(sp) != SEAT_PENDING:
+        return os.path.join(os.path.dirname(str(sp)), "prepare.lock")
+    store = getattr(a, "store", None)
+    if isinstance(store, (str, os.PathLike)) and store and str(store) != STORE:
+        return os.path.join(str(store), "prepare.lock")
+    return PREPARE_LOCK
+
+
+@contextlib.contextmanager
+def prepare_locked(a):
+    """Hold the shared preparation lock beside speakerguardd-provision so
+    speakerguardd-v2-provision.service and aurora-speaker-upgrade never
+    prepare, activate, or roll back speaker state concurrently. Released
+    around `systemctl restart v2_unit()` so systemd's own provisioning unit
+    can run without deadlocking while LOCK still holds off seat handovers."""
+    global _prepare_lock_depth
+    if _prepare_lock_depth > 0:
+        _prepare_lock_depth += 1
+        try:
+            yield
+        finally:
+            _prepare_lock_depth -= 1
+        return
+    path = prepare_lock_path(a)
+    make_parents(path, mode=0o755)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _prepare_lock_depth += 1
+        try:
+            yield
+        finally:
+            _prepare_lock_depth -= 1
+    finally:
+        os.close(fd)
 
 
 def provision_conf_with(text, path):
@@ -496,6 +694,25 @@ def playback_proof(acoustic, paths=None):
     return []
 
 
+def run_dir_of(a):
+    sp = getattr(a, "seat_pending", None)
+    if not isinstance(sp, (str, os.PathLike)) or not sp:
+        sp = SEAT_PENDING
+    return os.path.dirname(sp)
+
+
+def graph_dir_of(a):
+    explicit = getattr(a, "graph_dir", None)
+    if isinstance(explicit, (str, os.PathLike)) and explicit:
+        return explicit
+    # Keep unit tests isolated from live /run/speakerguardd-graph when a custom
+    # --seat-pending path is supplied.
+    sp = getattr(a, "seat_pending", None)
+    if isinstance(sp, (str, os.PathLike)) and sp and sp != SEAT_PENDING:
+        return os.path.join(os.path.dirname(sp), "graph")
+    return GRAPH_RUN_DIR
+
+
 def mark_seat_pending(path=None, switching=None):
     """Record that this boot's upgrade deferred until the first seat0 login.
     Lives in /run (root-only 0700/0600) so it clears automatically on reboot.
@@ -514,6 +731,115 @@ def mark_seat_pending(path=None, switching=None):
         if switching:
             f.write(f"switching={switching}\n")
     os.rename(tmp, path)
+
+
+def mark_preparing(a, stage, uid=None):
+    """Publish world-readable first-boot preparation state in
+    /run/speakerguardd-graph/preparing.state so user sessions
+    (speakerguardd-graph.service, speakerguardd-ready.service) can coordinate
+    without deadlocking or restarting PipeWire."""
+    if not getattr(a, "at_boot", False):
+        return
+    d = graph_dir_of(a)
+    path = os.path.join(d, "preparing.state")
+    with contextlib.suppress(OSError):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)
+        lines = [f"stage={stage}", f"pid={os.getpid()}"]
+        if uid is not None:
+            lines.append(f"uid={uid}")
+        write_file(path, "\n".join(lines) + "\n", 0o644)
+
+
+def clear_preparing(a):
+    path = os.path.join(graph_dir_of(a), "preparing.state")
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def mark_retry_pending(a, delay_s, reason):
+    """Publish that a same-session retry is pending so the desktop shows
+    'Speakers are being prepared' instead of unplugged External Headphones."""
+    if not getattr(a, "at_boot", False):
+        return
+    d = graph_dir_of(a)
+    path = os.path.join(d, "retry.state")
+    with contextlib.suppress(OSError):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)
+        write_file(path, f"next={int(delay_s)}\nreason={reason}\n", 0o644)
+    preparing_sink_on()
+
+
+def clear_retry_pending(a):
+    path = os.path.join(graph_dir_of(a), "retry.state")
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+    preparing_sink_off()
+
+
+def retry_pending_delay(a):
+    """If retry.state exists from an earlier boot run, return its scheduled
+    delay in seconds (defaulting to RETRY_DELAYS_S[0]); else None."""
+    path = os.path.join(graph_dir_of(a), "retry.state")
+    if not os.path.exists(path):
+        return None
+    try:
+        for line in (read_text(path) or "").splitlines():
+            if line.startswith("next="):
+                val = int(line.split("=", 1)[1].strip())
+                if val > 0:
+                    return val
+    except ValueError:
+        pass
+    return RETRY_DELAYS_S[0]
+
+
+def preparing_sink_on():
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = tool("speakerguardd-provision")
+        if not p or "preparing-on" not in run([p, "--help"]).stdout:
+            return
+        run_v2([p, "preparing-on"], timeout=10)
+
+
+def preparing_sink_off():
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = tool("speakerguardd-provision")
+        if not p or "preparing-off" not in run([p, "--help"]).stdout:
+            return
+        run_v2([p, "preparing-off"], timeout=10)
+
+
+def cancel_retry_timer(a=None):
+    if a is not None and not os.path.exists(os.path.join(graph_dir_of(a), "retry.state")):
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        if systemctl("is-active", "-q", f"{RETRY_TIMER_UNIT}.timer").returncode == 0:
+            systemctl("--no-ask-password", "stop", f"{RETRY_TIMER_UNIT}.timer")
+
+
+def schedule_retry(delay_s, unit="aurora-speaker-upgrade.service"):
+    """Arm a transient one-shot systemd timer to retry `unit` after `delay_s`
+    seconds in the current session. Returns True if armed, False to fall back
+    to EXIT_AGAIN."""
+    if not shutil.which("systemd-run"):
+        return False
+    cancel_retry_timer()
+    r = run([
+        "systemd-run", "--quiet", "--no-ask-password", f"--unit={RETRY_TIMER_UNIT}",
+        f"--on-active={int(delay_s)}s", "--timer-property=AccuracySec=1s",
+        "--description=Retry speaker protection setup (aurora-speaker-upgrade)",
+        "systemctl", "start", "--no-block", unit,
+    ], stdin=subprocess.DEVNULL, timeout=15)
+    return r.returncode == 0
+
+
+def reset_retry_count(a):
+    d = run_dir_of(a)
+    for name in ("unsteady-tries", "network-tries"):
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(d, name))
 
 
 def write_notice(text, path=None):
@@ -570,32 +896,39 @@ def clear_seat_pending(path=None):
 
 def note_switching(a):
     """In a boot run that a login may restart (the marker is there): name the
-    seat user it runs for."""
+    seat host it runs for."""
     path = getattr(a, "seat_pending", None) or SEAT_PENDING
     if getattr(a, "at_boot", False) and os.path.lexists(path):
-        mark_seat_pending(path, seat0_user())
+        mark_seat_pending(path, seat0_host())
 
 
-def unsteady_again(a):
-    """Whether the boot unit tries once more after an unsteady graph, counted
-    in /run. A login's quick restarts of the audio session can use up rtkit's
-    budget: PipeWire then has no real-time priority until it starts again
-    later (speakerguardd#493)."""
+def next_retry_delay(a, endless=False, kind="unsteady"):
+    """Return the next delay in seconds from RETRY_DELAYS_S (30 s, 1, 2, 5,
+    10 min), incrementing the per-boot retry counter for `kind` in /run.
+    Returns None once the schedule is exhausted (unless `endless`, which
+    repeats the final 10 min interval, e.g. while waiting for Wi-Fi on an
+    offline first boot)."""
     if not getattr(a, "at_boot", False):
-        return False
-    path = os.path.join(os.path.dirname(getattr(a, "seat_pending", None) or SEAT_PENDING), "unsteady-tries")
+        return None
+    path = os.path.join(run_dir_of(a), f"{kind}-tries")
     try:
         tries = int(read_text(path) or 0)
     except (OSError, ValueError):
-        tries = UNSTEADY_TRIES
-    if tries >= UNSTEADY_TRIES:
-        return False
+        tries = len(RETRY_DELAYS_S)
+    if tries >= len(RETRY_DELAYS_S):
+        return RETRY_DELAYS_S[-1] if endless else None
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(path), 0o700)
         write_file(path, f"{tries + 1}\n", 0o600)
     except OSError:
-        return False  # without a count there is no end to it
-    return True
+        return None  # without a count there is no end to it
+    return RETRY_DELAYS_S[tries]
+
+
+def unsteady_again(a):
+    """Backward-compatible boolean wrapper over next_retry_delay()."""
+    return next_retry_delay(a, endless=False) is not None
 
 
 def _uid_range(path="/etc/login.defs"):
@@ -647,6 +980,142 @@ def seat0_user(etc="/etc"):
     if not (lo <= pw.pw_uid <= hi) or os.path.basename(pw.pw_shell or "") in ("nologin", "false"):
         return None
     return pw.pw_name
+
+
+def seat0_host(etc="/etc"):
+    """Active seat0 regular user, greeter, or first-boot setup user
+    (gnome-initial-setup, gdm-greeter, plasma-setup), or None."""
+    u = seat0_user() if etc == "/etc" else seat0_user(etc)
+    if u:
+        return u
+    session = seat0_session()
+    if session is None:
+        return None
+    _, name, cls = session
+    if cls == "greeter" or (cls == "user" and name == "plasma-setup"):
+        try:
+            pw = pwd.getpwnam(name)
+        except (KeyError, TypeError):
+            return None
+        if pw.pw_uid != 0:
+            return pw.pw_name
+    return None
+
+
+def hand_over_if_seat_moved(v2_unit_name):
+    """If seat0 moved to another user while aurora-speaker-upgrade was
+    completing the switch (e.g. gnome-initial-setup -> new user), trigger
+    handover synchronously before clearing `preparing.state` so the new
+    user's PipeWire starts directly on the finished speaker graph."""
+    p = tool("speakerguardd-provision")
+    if not p:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        run_v2([p, "seat", "--unit", v2_unit_name, "--graph-unit", graph_unit()], timeout=30)
+
+
+def read_v2_user(conf=None):
+    """The provisioned seat user's name from speakerguardd.conf, or None."""
+    text = read_text(conf or V2_CONF) or ""
+    for line in text.splitlines():
+        if line.startswith("SGV2_USER="):
+            return line.split("=", 1)[1].strip() or None
+    return None
+
+
+def read_v2_uid(conf=None):
+    """The provisioned seat user's UID from speakerguardd.conf, or None."""
+    text = read_text(conf or V2_CONF) or ""
+    for line in text.splitlines():
+        if line.startswith("SGV2_UID="):
+            val = line.split("=", 1)[1].strip()
+            if val.isdigit():
+                return int(val)
+    return None
+
+
+def _user_unit_state(uid, unit):
+    """Query `uid`'s user systemd manager for `unit`'s ActiveState,
+    or None when the user has no running user bus or the query fails.
+
+    Uses setpriv directly on the user's own bus rather than
+    `systemctl --user --machine=USER@` (which fails under piped stdout from a
+    system unit), matching speakerguardd-provision's user_systemctl()."""
+    if uid is None:
+        return None
+    rt = f"/run/user/{uid}"
+    if not os.path.exists(os.path.join(rt, "bus")):
+        return None
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    env = {
+        "PATH": os.environ.get("PATH") or "/usr/bin:/bin",
+        "HOME": pw.pw_dir,
+        "USER": pw.pw_name,
+        "LOGNAME": pw.pw_name,
+        "XDG_RUNTIME_DIR": rt,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus",
+    }
+    cmd = [
+        "setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--",
+        "systemctl", "--user", "show", "--property=ActiveState", "--value", unit,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return (r.stdout or "").strip() or None
+
+
+def _user_pipewire_state(uid):
+    """Query `uid`'s user systemd manager for `pipewire.service`'s ActiveState."""
+    return _user_unit_state(uid, "pipewire.service")
+
+
+def _user_pipewire_socket_state(uid):
+    """Query `uid`'s user systemd manager for `pipewire.socket`'s ActiveState."""
+    return _user_unit_state(uid, "pipewire.socket")
+
+
+def session_pipewire_running(uid):
+    """Whether `uid`'s `pipewire.service` is active and its socket exists.
+
+    Checking only `/run/user/<uid>/pipewire-0` is not enough under socket
+    activation: `pipewire.socket` creates that file before `pipewire.service`
+    starts, while `speakerguardd-graph.service` is still holding PipeWire."""
+    if uid is None:
+        return False
+    return _user_pipewire_state(uid) == "active" and os.path.exists(f"/run/user/{uid}/pipewire-0")
+
+
+def session_pipewire_waiting(uid):
+    """Whether `uid` has a running user systemd manager whose `pipewire.socket`
+    is active (listening) while `pipewire.service` has not started yet (e.g.
+    held behind `speakerguardd-graph.service`). A stopped `pipewire.socket`
+    returns False so the caller runs `session_start()` instead of waiting on
+    a dead socket."""
+    state = _user_pipewire_state(uid)
+    if state is None or state in ("active", "activating"):
+        return False
+    return _user_pipewire_socket_state(uid) == "active"
+
+
+def wait_session_pipewire(uid, limit=SESSION_APPEAR_WAIT_S, sleep=time.sleep, clock=time.monotonic):
+    """Wait up to `limit` s for `uid`'s `pipewire.service` to become active
+    (and its socket to exist) after `speakerguardd-graph.service` links the
+    generated graph (zero-restart path)."""
+    if uid is None or session_pipewire_running(uid):
+        return True
+    deadline = clock() + limit
+    while clock() < deadline:
+        if session_pipewire_running(uid):
+            return True
+        sleep(0.1)
+    return session_pipewire_running(uid)
 
 
 def _only_no_seat_reason(stderr):
@@ -705,7 +1174,36 @@ def _only_graph_refused(path):
     return [st.get("name") for st in steps if isinstance(st, dict) and st.get("result") != "pass"] == ["graph"]
 
 
-def selfcheck(a, mode=None, sleep=time.sleep):
+def _is_sched_other(path):
+    """Whether verify's graph step refused specifically because PipeWire's
+    speaker loop ran with SCHED_OTHER (failed RT promotion)."""
+    try:
+        steps = json.loads(read_text(path) or "{}").get("steps", [])
+    except ValueError:
+        return False
+    for st in steps:
+        if isinstance(st, dict) and st.get("name") == "graph" and st.get("result") == "refused":
+            return "SCHED_OTHER" in str(st.get("detail", ""))
+    return False
+
+
+def rtkit_ready(timeout=5.0):
+    """Probe whether rtkit-daemon answers on D-Bus (fallback check when a host
+    lacks RLIMIT_RTPRIO). True = responsive, False = unresponsive, None = no busctl."""
+    if not shutil.which("busctl"):
+        return None
+    try:
+        r = run([
+            "busctl", "get-property",
+            "org.freedesktop.RealtimeKit1", "/org/freedesktop/RealtimeKit1",
+            "org.freedesktop.RealtimeKit1", "MaxRealtimePriority",
+        ], timeout=timeout)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def selfcheck(a, mode=None, sleep=time.sleep, *, need_session_uid=None, seat=None):
     """SGFIX's verify: 0 pass, 1 refused, 2 cannot run, 3 error. Until
     `verify` exists: a passing record for this kernel and blob, else a full
     `run`. On a dual kernel the hardware record of this kernel is made
@@ -713,7 +1211,11 @@ def selfcheck(a, mode=None, sleep=time.sleep):
     already), with the speakers on the v2 lease, so verify has it. On a
     v2-only kernel the record is made when `check` finds no passing record
     for this kernel and blob yet (a fresh install's first login, or a new
-    blob). True when verify left its live pilots to selfcheck_live."""
+    blob). When `need_session_uid` is set, the user's PipeWire has not started
+    yet (speakerguardd-graph.service is waiting on Step 1): release it with
+    `stage=need-session` so PipeWire starts ONCE with the finished graph
+    instead of being stopped and restarted. True when verify left its live
+    pilots to selfcheck_live."""
     p = tool("speakerguardd-selfcheck")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-selfcheck)")
@@ -732,10 +1234,16 @@ def selfcheck(a, mode=None, sleep=time.sleep):
         # gate started nothing), and a refusal may have removed the graph:
         # generate it from the record just made and bring the session onto
         # it (as speakerguardd-selfcheck.service's ExecStartPost does at
-        # boot), so verify's graph step sees it. The session stopped before
-        # the switch (session_stop) starts on it.
+        # boot), so verify's graph step sees it.
         graph_activate()
-        session_start()
+        if need_session_uid is not None:
+            # Release speakerguardd-graph.service so PipeWire starts once on
+            # the finished graph without any stop/restart cycle.
+            mark_preparing(a, "need-session", uid=need_session_uid)
+            wait_session_pipewire(need_session_uid, sleep=sleep)
+            mark_preparing(a, "verify-user", uid=need_session_uid)
+        else:
+            session_start()
     elif mode == "v2-only" and has_verify:
         # On a v2-only kernel a fresh install's first login (or a new blob)
         # has no bound hardware record yet: run the silent hardware check
@@ -745,8 +1253,7 @@ def selfcheck(a, mode=None, sleep=time.sleep):
         # blob, leave the running session and v2 alone and only ensure this
         # boot's graph is generated.
         if run_v2([p, "check", "--params", PARAMS]).returncode != 0:
-            try:
-                session_stop()
+            if need_session_uid is not None:
                 systemctl("stop", v2_unit())
                 r = run_v2([p, "run", "--params", PARAMS, "--", *v2_tuning_args()])
                 sys.stderr.write(r.stderr[-3000:])
@@ -754,26 +1261,64 @@ def selfcheck(a, mode=None, sleep=time.sleep):
                     raise Refused(f"the silent hardware self-check failed on this kernel (exit {r.returncode}): "
                                   f"{NO_SWITCH}")
                 graph_activate()
-            finally:
-                session_start()
+                mark_preparing(a, "need-session", uid=need_session_uid)
+                wait_session_pipewire(need_session_uid, sleep=sleep)
+                mark_preparing(a, "verify-user", uid=need_session_uid)
+            else:
+                try:
+                    session_stop()
+                    systemctl("stop", v2_unit())
+                    r = run_v2([p, "run", "--params", PARAMS, "--", *v2_tuning_args()])
+                    sys.stderr.write(r.stderr[-3000:])
+                    if r.returncode != 0:
+                        raise Refused(f"the silent hardware self-check failed on this kernel (exit {r.returncode}): "
+                                      f"{NO_SWITCH}")
+                    graph_activate()
+                finally:
+                    session_start()
         else:
             graph_activate()
+            if need_session_uid is not None:
+                mark_preparing(a, "need-session", uid=need_session_uid)
+                wait_session_pipewire(need_session_uid, sleep=sleep)
+                mark_preparing(a, "verify-user", uid=need_session_uid)
     early = False
     if has_verify:
         # speakerguardd v2 starts only after this check.
         early = "--before-start" in help_text
         argv = [p, "verify", "--params", PARAMS, "--json", js] + (["--before-start"] if early else [])
+        watch = _switch_seat if seat is None else seat
         with contextlib.suppress(FileNotFoundError):
             os.unlink(js)
-        r = run_v2(argv)
-        if early and r.returncode == 1 and _only_graph_refused(js):
-            # The session has just started, often in the middle of a login:
-            # its graph may still be loading.
+        r = run_v2_watching_seat(argv, seat=watch)
+        if r.returncode != 0 and _seat_changed(watch):
             sys.stderr.write(r.stderr[-3000:])
-            say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
-            sleep(LIVE_AGAIN_S)
+            raise SeatMoved("seat0's session changed during the pre-start speaker check")
+        if early and r.returncode == 1 and _only_graph_refused(js):
+            sys.stderr.write(r.stderr[-3000:])
+            if _is_sched_other(js):
+                # PipeWire only requests RT priority at startup: re-checking
+                # the same PID cannot pass. Wait past rtkit's 20 s burst
+                # window, confirm rtkit responds if used, and restart PipeWire
+                # once before checking again.
+                say(f"PipeWire speaker loop lacked real-time priority; waiting {RTKIT_BURST_WAIT_S} s for rtkit and restarting audio once")
+                _sleep_watching_seat(RTKIT_BURST_WAIT_S, watch, sleep=sleep)
+                if rtkit_ready() is False:
+                    say("rtkit is not answering on D-Bus yet; deferring to scheduled retry")
+                    raise GraphUnsteady("the speaker graph lacked real-time priority (rtkit unavailable): "
+                                        f"{NO_SWITCH}; retrying in this session")
+                session_stop()
+                session_start()
+            else:
+                # The session has just started, often in the middle of a login:
+                # its graph may still be loading.
+                say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
+                _sleep_watching_seat(LIVE_AGAIN_S, watch, sleep=sleep)
             os.unlink(js)
-            r = run_v2(argv)
+            r = run_v2_watching_seat(argv, seat=watch)
+            if r.returncode != 0 and _seat_changed(watch):
+                sys.stderr.write(r.stderr[-3000:])
+                raise SeatMoved("seat0's session changed during the pre-start speaker check")
             if r.returncode == 1 and _only_graph_refused(js):
                 sys.stderr.write(r.stderr[-3000:])
                 raise GraphUnsteady("the speaker graph was not steady before speakerguardd v2 started, twice: "
@@ -791,8 +1336,8 @@ def selfcheck(a, mode=None, sleep=time.sleep):
     if code == 2:
         why = _cannot_reason(js)
         if why:
-            raise Retry(f"the self-check cannot run now ({why}): try again later")
-        raise Retry("the self-check cannot run now (a session holds the speakers, or no card): try again later")
+            raise GraphUnsteady(f"the self-check cannot run now ({why}): try again later")
+        raise GraphUnsteady("the self-check cannot run now (a session holds the speakers, or no card): try again later")
     raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
 
 
@@ -800,30 +1345,38 @@ def selfcheck(a, mode=None, sleep=time.sleep):
 LIVE_AGAIN_S = 10
 
 
-def selfcheck_live(a, sleep=time.sleep):
+def selfcheck_live(a, sleep=time.sleep, seat=None):
     """The whole verify, once v2 runs. True when it played its silent pilots
     (it plays none without a user session). A graph that stalled under the
     pilots gets a second look, which must play them too: a look that played
-    nothing cannot clear one that refused. Otherwise the switch does not go
-    through, but as GraphUnsteady and not as a refusal of this Mac."""
+    nothing cannot clear one that refused. When `seat` is given and seat0's
+    session changes (e.g. the owner signs in and takes /dev/snd uaccess ACLs
+    from the setup wizard), the check stops immediately with SeatMoved instead
+    of waiting LIVE_AGAIN_S and repeating in the old session."""
     js = os.path.join(a.scratch, "selfcheck.json")
+    watch = _switch_seat if seat is None else seat
     for again in (True, False):
+        if _seat_changed(watch):
+            raise SeatMoved("seat0's session changed during the live check")
         with contextlib.suppress(FileNotFoundError):
             os.unlink(js)
-        r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
+        r = run_v2_watching_seat([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js],
+                                 seat=watch)
         sys.stderr.write(r.stderr[-3000:])
+        if r.returncode != 0 and _seat_changed(watch):
+            raise SeatMoved("seat0's session changed during the live check")
         if r.returncode != 1 or not _only_graph_refused(js):
             break
         if not again:
             raise GraphUnsteady("the speaker graph was not steady under the running speakerguardd v2, twice: "
                                 f"{NO_SWITCH}; try again later")
         say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
-        sleep(LIVE_AGAIN_S)
+        _sleep_watching_seat(LIVE_AGAIN_S, watch, sleep=sleep)
     if r.returncode == 2:
         why = _cannot_reason(js)
         if why:
-            raise Retry(f"the self-check cannot run on the running speakerguardd v2 now ({why}): try again later")
-        raise Retry("the self-check cannot run on the running speakerguardd v2 now: try again later")
+            raise GraphUnsteady(f"the self-check cannot run on the running speakerguardd v2 now ({why}): try again later")
+        raise GraphUnsteady("the self-check cannot run on the running speakerguardd v2 now: try again later")
     if r.returncode != 0:
         raise Refused(f"the speaker self-check refused the running speakerguardd v2 (exit {r.returncode}): {NO_SWITCH}")
     played = json.loads(read_text(js))["live_pilots"]
@@ -1067,16 +1620,28 @@ def wait_v2(played, wait=GRANT_WAIT_S):
 
 # --- commands ----------------------------------------------------------------
 
+LOCK_RETRIES = 3
+LOCK_RETRY_DELAY_S = 0.01
+
+
 @contextlib.contextmanager
-def locked():
+def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep):
+    global _upgrade_lock_depth
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Retry("another aurora-speaker-upgrade is running") from None
+    for attempt in range(retries + 1):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if attempt >= retries:
+                os.close(fd)
+                raise Retry("another aurora-speaker-upgrade is running") from None
+            sleep(delay)
+    _upgrade_lock_depth += 1
     try:
         yield
     finally:
+        _upgrade_lock_depth -= 1
         os.close(fd)
 
 
@@ -1252,18 +1817,35 @@ def switch_failed(a, seat, e):
     longer `seat`, the one it started with. What the self-check looked at (the
     session's PipeWire, its user) may have gone away under it. An amplifier
     fault is this Mac's own and stays a refusal."""
-    if isinstance(e, AmpFault) or seat0_session() == seat:
+    if isinstance(e, AmpFault) or (not isinstance(e, SeatMoved) and seat0_session() == seat):
         clear_seat_pending(getattr(a, "seat_pending", None))
         return
     if getattr(a, "at_boot", False):
-        # The next login retries at once, the unit itself after a while.
+        # The next login retries at once, the retry timer shortly after.
         mark_seat_pending(getattr(a, "seat_pending", None))
-    raise SeatMoved(f"seat0's session changed during the switch ({str(e).splitlines()[0]})") from None
+        mark_retry_pending(a, 5, "seat-moved")
+    moved = SeatMoved(f"seat0's session changed during the switch ({str(e).splitlines()[0]})")
+    moved.retry_delay = 5
+    raise moved from None
+
+
+def _fmt_delay(delay_s):
+    if delay_s < 60:
+        return f"in about {delay_s} s"
+    mins = delay_s // 60
+    return f"in about {mins} minute" if mins == 1 else f"in about {mins} minutes"
 
 
 def unsteady_notice(a, mode, e):
-    e.again = unsteady_again(a)
-    when = "in about a minute" if e.again else "at the next start"
+    delay = next_retry_delay(a, endless=False)
+    e.again = delay is not None
+    e.retry_delay = delay
+    if delay is not None:
+        mark_retry_pending(a, delay, "graph-unsteady")
+        when = _fmt_delay(delay)
+    else:
+        clear_retry_pending(a)
+        when = "at the next start"
     floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
                  "on yet.", f"It is tried again {when}, or now: sudo aurora-speaker-upgrade.")
 
@@ -1322,125 +1904,188 @@ def _cmd_run(a):
     ident = card_identity(card)
     if not ident:
         raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
+    cancel_retry_timer(a)
     key = collect_key(identity, a)
     # A boot run that already stored the tuning but could not switch (no seat
     # user yet) goes on from the store: the first login needs no network.
     stored = stored_tuning(identity, a, state, have, key) if getattr(a, "at_boot", False) else None
     # Only the first run of a boot waits for the network. A later one (the
-    # unit's restart, a login) tries once, so that it does not hold the lock
-    # against a run by hand; the unit starts it again.
+    # retry timer, a login) tries once, so that it does not hold the lock
+    # against a run by hand.
     wait = NET_WAIT_S if getattr(a, "at_boot", False) \
         and not os.path.lexists(getattr(a, "seat_pending", None) or SEAT_PENDING) else 0
     note_switching(a)
-    try:
-        b, prov = stored or acquire_waiting(identity, a, wait)
-    except NoDecoder:
-        floor_notice(a, mode, "speaker protection needs the lzfse package to read this Mac's speaker tuning, and it "
-                     "is not installed.",
-                     "Install lzfse; it is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
-        raise
-    except Unreachable:
-        if getattr(a, "at_boot", False):
-            # A fresh install's first boot often has no network yet (Wi-Fi
-            # is joined in the first-run wizard, or by the user after the
-            # login). The unit starts this run again every minute
-            # (EXIT_AGAIN), and the next regular login on seat0 retries
-            # at once (speakerguardd-seat), as for a missing seat user.
-            mark_seat_pending(getattr(a, "seat_pending", None))
-            floor_notice(a, mode,
-                         "speaker protection needs the network once to read this Mac's speaker tuning, and it "
-                         "was not reachable at boot.",
-                         "It is tried again within about a minute of the network coming up, or now: "
-                         "sudo aurora-speaker-upgrade.")
-        raise
     if stored:
-        say(f"tuning {prov.get('aid')} from macOS {prov.get('macos_build')} ({prov.get('source')}), stored earlier")
-    same_speaker_card(mode, card, ident)
-    store.ensure()
-    if not have or digest(have) != digest(b):
-        store.put_bundle(b)
-        say(f"stored in {store.bundle} (root only)")
-    if "provision_conf_before" not in state:
-        state["provision_conf_before"] = read_text(PROVISION_CONF)
-    if not stored:
-        state["collected"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    state.update(prov, digest=digest(b), collect_key=key, switched=False)
-    store.save(state)
-    if a.no_switch:
-        say("collected; --no-switch: nothing switched")
-        return EXIT_OK
-    if mode == "legacy-only":
-        raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
-                      "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
-    for attempt in range(2):
-        seat = seat0_session()
-        note_switching(a)  # the login may have come during the download
-        write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+        mark_preparing(a, "fetch")
+    try:
         try:
-            if mode == "dual":
-                older_stop()
-            provision(store, a)
-            if mode == "dual":
-                # No session may run across the switch: it would keep starting
-                # the speaker PCM the lease refuses. It starts again on v2's
-                # graph once the self-check made it (selfcheck), or on the
-                # distribution's when the switch does not go through (back_to_floor).
-                session_stop()
-                # The self-check takes a v2 lease itself: v2 must own the
-                # interface while it runs; the kernel falls back to its volume
-                # lock (from the floor) 30 s after the last owner closes, and
-                # speakerguardd's ExecStartPre switches it again when the
-                # supervisor starts.
-                interface_set(card, IF_V2)
-            live_owed = selfcheck(a, mode)
-            break
-        except NoSeatUser:
-            back_to_floor(store, state, mode, card)
+            b, prov = stored or acquire_waiting(identity, a, wait)
+        except NoDecoder:
+            clear_retry_pending(a)
+            floor_notice(a, mode, "speaker protection needs the lzfse package to read this Mac's speaker tuning, and it "
+                         "is not installed.",
+                         "Install lzfse; it is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
+            raise
+        except Unreachable as e:
+            # Offline at first boot: stop holding login immediately, show
+            # "Speakers are being prepared", and schedule progressive retries.
+            clear_preparing(a)
             if getattr(a, "at_boot", False):
                 mark_seat_pending(getattr(a, "seat_pending", None))
-                # Reconcile after publishing seat-pending: a first login that
-                # landed between provision() and mark_seat_pending() may have
-                # already fired speakerguardd-seat.service before the marker
-                # existed, so check active seat0 once and retry immediately.
-                if attempt == 0 and seat0_user():
-                    say("seat0 user logged in while deferring; retrying now")
-                    continue
+                delay = next_retry_delay(a, endless=True, kind="network")
+                e.retry_delay = delay
+                mark_retry_pending(a, delay or RETRY_DELAYS_S[0], "network")
+                floor_notice(a, mode,
+                             "speaker protection needs the network once to read this Mac's speaker tuning, and it "
+                             "was not reachable at boot.",
+                             f"It is tried again {_fmt_delay(delay or RETRY_DELAYS_S[0])}, or now: "
+                             "sudo aurora-speaker-upgrade.")
             raise
-        except (Refused, Retry) as e:
-            back_to_floor(store, state, mode, card)
-            switch_failed(a, seat, e)
-            if isinstance(e, GraphUnsteady):
-                unsteady_notice(a, mode, e)
-            raise
-    # v2's gate reads this when v2 starts. The switch itself is on record only
-    # after the live check: a run cut short before that is done again.
-    write_file(store.interface, "v2\n", 0o600)
-    systemctl("daemon-reload")
-    systemctl("reset-failed", v2_unit())
-    r = systemctl("restart", v2_unit())
-    try:
-        # The pilots first: with nothing playing v2 has nothing to grant.
-        if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
-            raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
-    except (Refused, Retry) as failed:
-        # A fault under the pilots also fails the live check, as a stalled
-        # graph for example: v2's log decides, read before v2 stops.
-        e = failed
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if amp_fault(v2_log(v2_unit())):
-                e = AmpFault(AMP_FAULT)
-        back_to_floor(store, state, mode, card)
-        switch_failed(a, seat, e)
-        if isinstance(e, GraphUnsteady):
-            unsteady_notice(a, mode, e)
-        raise e
-    state["switched"] = True
-    store.save(state)
-    clear_seat_pending(getattr(a, "seat_pending", None))
-    clear_notice(getattr(a, "notice", None))
-    say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
-        f"{prov.get('source')})")
-    return EXIT_OK
+        if stored:
+            say(f"tuning {prov.get('aid')} from macOS {prov.get('macos_build')} ({prov.get('source')}), stored earlier")
+        same_speaker_card(mode, card, ident)
+        store.ensure()
+        if not have or digest(have) != digest(b):
+            store.put_bundle(b)
+            say(f"stored in {store.bundle} (root only)")
+        if "provision_conf_before" not in state:
+            state["provision_conf_before"] = read_text(PROVISION_CONF)
+        if not stored:
+            state["collected"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        state.update(prov, digest=digest(b), collect_key=key, switched=False)
+        store.save(state)
+        if a.no_switch:
+            say("collected; --no-switch: nothing switched")
+            return EXIT_OK
+        if mode == "legacy-only":
+            raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
+                          "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
+        for attempt in range(2):
+            seat = seat0_session()
+            note_switching(a)  # the login may have come during the download
+            mark_preparing(a, "compile")
+            retrying_loop = False
+            with prepare_locked(a):
+                try:
+                    write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+                    if mode == "dual":
+                        older_stop()
+                    provision(store, a)
+                    target_uid = read_v2_uid() if getattr(a, "at_boot", False) else None
+                    need_session_uid = (target_uid if target_uid is not None
+                                        and session_pipewire_waiting(target_uid) else None)
+                    if mode == "dual":
+                        # Only skip session_stop when a freshly logged-in user's
+                        # speakerguardd-graph.service is waiting on us (their
+                        # PipeWire has not started yet), so it starts ONCE with
+                        # the finished graph.
+                        if need_session_uid is None:
+                            session_stop()
+                        interface_set(card, IF_V2)
+                    with _watching_seat(seat):
+                        live_owed = selfcheck(a, mode) if need_session_uid is None else selfcheck(a, mode, need_session_uid=need_session_uid)
+                    # v2's gate reads this when v2 starts. The switch itself is on
+                    # record only after the live check: a run cut short before that
+                    # is done again. Written under prepare_locked before releasing
+                    # it for `systemctl restart v2_unit()`.
+                    write_file(store.interface, "v2\n", 0o600)
+                except NoSeatUser:
+                    back_to_floor(store, state, mode, card)
+                    if getattr(a, "at_boot", False):
+                        mark_seat_pending(getattr(a, "seat_pending", None))
+                        # Reconcile after publishing seat-pending: a first login or
+                        # setup session that landed between provision() and
+                        # mark_seat_pending() may have already fired seat.service,
+                        # so check active seat0 once and retry immediately.
+                        if attempt == 0 and seat0_host():
+                            say("seat0 session started while deferring; retrying now")
+                            retrying_loop = True
+                        else:
+                            clear_retry_pending(a)
+                    if not retrying_loop:
+                        raise
+                except (Refused, Retry) as e:
+                    retrying_seat = (
+                        attempt == 0 and getattr(a, "at_boot", False)
+                        and not isinstance(e, AmpFault)
+                        and (isinstance(e, SeatMoved) or _seat_changed(seat))
+                        and bool(seat0_host())
+                    )
+                    if not retrying_seat:
+                        clear_preparing(a)
+                    back_to_floor(store, state, mode, card)
+                    if retrying_seat:
+                        say("seat0 changed during the switch; repeating immediately in the new session")
+                        retrying_loop = True
+                    else:
+                        switch_failed(a, seat, e)
+                        if isinstance(e, GraphUnsteady):
+                            unsteady_notice(a, mode, e)
+                        raise
+            if retrying_loop:
+                continue
+            systemctl("daemon-reload")
+            systemctl("reset-failed", v2_unit())
+            r = systemctl("restart", v2_unit())
+            try:
+                # The pilots first: with nothing playing v2 has nothing to grant.
+                if r.returncode != 0 or not wait_v2(False):
+                    raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+                live_played = False
+                if live_owed:
+                    with _watching_seat(seat):
+                        live_played = selfcheck_live(a)
+                if not wait_v2(live_played):
+                    raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+                break
+            except (Refused, Retry) as failed:
+                # A fault under the pilots also fails the live check, as a stalled
+                # graph for example: v2's log decides, read before v2 stops.
+                e = failed
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    if amp_fault(v2_log(v2_unit())):
+                        e = AmpFault(AMP_FAULT)
+                retrying_seat = (
+                    attempt == 0 and getattr(a, "at_boot", False)
+                    and not isinstance(e, AmpFault)
+                    and (isinstance(e, SeatMoved) or _seat_changed(seat))
+                    and bool(seat0_host())
+                )
+                if not retrying_seat:
+                    clear_preparing(a)
+                with prepare_locked(a):
+                    back_to_floor(store, state, mode, card)
+                    if retrying_seat:
+                        say("seat0 changed during the live check; repeating immediately in the new session")
+                        retrying_loop = True
+                    else:
+                        switch_failed(a, seat, e)
+                        if isinstance(e, GraphUnsteady):
+                            unsteady_notice(a, mode, e)
+                        raise e
+            if retrying_loop:
+                continue
+        state["switched"] = True
+        store.save(state)
+        clear_seat_pending(getattr(a, "seat_pending", None))
+        cancel_retry_timer(a)
+        clear_retry_pending(a)
+        reset_retry_count(a)
+        clear_notice(getattr(a, "notice", None))
+        # If the user logged in while we were finishing the switch on the setup
+        # wizard (before interface=v2 existed, so seat.service skipped the
+        # event), hand over synchronously before clearing preparing.state.
+        if getattr(a, "at_boot", False):
+            prov_user = read_v2_user()
+            now_host = seat0_host() if prov_user else None
+            if prov_user and now_host and now_host != prov_user:
+                say(f"seat0 moved from {prov_user} to {now_host} during switch; handing over now")
+                hand_over_if_seat_moved(v2_unit())
+        say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
+            f"{prov.get('source')})")
+        return EXIT_OK
+    finally:
+        clear_preparing(a)
 
 
 def own_code():
@@ -1519,6 +2164,9 @@ def cmd_run(a):
         code = _cmd_run(a)
     except (Refused, collect.CollectError) as e:
         clear_seat_pending(getattr(a, "seat_pending", None))
+        clear_preparing(a)
+        cancel_retry_timer(a)
+        clear_retry_pending(a)
         with contextlib.suppress(Exception):
             store.ensure()
             fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -1694,12 +2342,14 @@ def main(argv=None):
     os.umask(0o077)
     cmds = {"run": cmd_run, "check": cmd_check, "collect": cmd_collect, "status": cmd_status,
             "interface-apply": cmd_interface_apply}
+    held_lock = False
     try:
         if a.cmd in ("status", "interface-apply"):
             # Never behind the lock: status only reads, and interface-apply
             # only repeats the gate's switch; neither waits for a run.
             return cmds[a.cmd](a)
         with locked():
+            held_lock = True
             try:
                 return cmds[a.cmd](a)
             finally:
@@ -1712,8 +2362,27 @@ def main(argv=None):
         return EXIT_REFUSED
     except Retry as e:
         say(f"not now: {e}")
-        again = isinstance(e, (Unreachable, SeatMoved)) or getattr(e, "again", False)
-        return EXIT_AGAIN if again and a.at_boot else EXIT_RETRY
+        if a.at_boot:
+            delay = getattr(e, "retry_delay", None)
+            if delay is not None:
+                if schedule_retry(delay):
+                    say(f"scheduled retry {_fmt_delay(delay)}")
+                    return EXIT_RETRY
+                return EXIT_AGAIN
+            again = isinstance(e, (Unreachable, SeatMoved)) or getattr(e, "again", False)
+            if again:
+                return EXIT_AGAIN
+            if held_lock:
+                clear_retry_pending(a)
+            return EXIT_RETRY
+        if held_lock:
+            # A manual run stopped the boot retry timer while holding the lock;
+            # if a boot retry is still pending, re-arm the timer so background
+            # retries resume once the network or audio graph is ready.
+            pending_delay = retry_pending_delay(a)
+            if pending_delay is not None and schedule_retry(pending_delay):
+                say(f"re-armed pending retry {_fmt_delay(pending_delay)}")
+        return EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")
         return EXIT_REFUSED

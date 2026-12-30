@@ -162,6 +162,7 @@ class Base(unittest.TestCase):
         # The live machine's card, seat and users are stand-ins.
         self.patch(prov, "find_card", lambda hw, want, wait, **kw: (0, want))
         self.patch(prov.wiring, "speaker_devices", lambda idx, *args: {"speaker_dev": 1, "sense_dev": 2})
+        self.patch(prov, "seat0_greeter", lambda: None)
         self.patch(prov, "seat0_user", lambda rng: None)
         self.patch(prov, "autologin_user", lambda etc: None)
         self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
@@ -781,6 +782,8 @@ class Seat(Base):
 
 
 REAL_SEAT0_USER = prov.seat0_user
+REAL_SEAT0_GREETER = prov.seat0_greeter
+REAL_AUTOLOGIN_USER = prov.autologin_user
 REAL_REFRESH_SEAT = prov.refresh_seat_session
 
 
@@ -798,6 +801,7 @@ class Handover(Base):
             pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
         self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
         self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
         self.patch(prov, "starts_at_boot", lambda u: True)
         self.unit = ("active", False, 77)
         self.patch(prov, "unit_state", lambda u: self.unit)
@@ -1118,6 +1122,7 @@ class HandoverStoppedSockets(Base):
             pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
         self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
         self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
         self.patch(prov, "starts_at_boot", lambda u: True)
         self.patch(prov, "unit_state", lambda u: ("active", False, 77))
         self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
@@ -1704,6 +1709,24 @@ class Graph(Base):
                 "api.alsa.card.id": "AppleJ316HPAI", "api.alsa.pcm.device": "1",
                 "api.alsa.path": "hw:1,1", "api.alsa.pcm.stream": "playback",
             }))
+
+    def test_wireplumber_does_not_open_the_microphone_card(self):
+        """Opening it to look at its formats makes the kernel's indicator flash at each login."""
+        import gen
+        for path in sorted(glob.glob(os.path.join(gen.PKG, "wireplumber", "61-sgv2-mic-*.conf"))):
+            with self.subTest(os.path.basename(path)), open(path) as f:
+                rule = [r for r in f.read().split("matches = [")[1:] if "device.disabled = true" in r]
+                self.assertEqual(len(rule), 1)
+                clauses = re.findall(r'\{ device\.name = "~alsa_card\.\*", api\.alsa\.card\.name = "~(.*?)" \}', rule[0])
+                self.assertEqual(len(clauses), rule[0].split("]")[0].count("{"))
+                def skipped(name):
+                    return any(re.search(c, name) for c in clauses)
+                for name in ("MacBook Pro Microphones", "MacBook Air Microphones", "iMac Microphones",
+                             "MacBook Pro J614 HPAI", "MacBook Air J413 AOP"):
+                    self.assertTrue(skipped(name), name)
+                for name in ("MacBook Pro J616", "MacBook Pro J616 Jack", "Mac mini J473", "Apple HDMI", "USB Audio",
+                             "Yeti Stereo Microphone", "USB Microphones"):
+                    self.assertFalse(skipped(name), name)
 
     def test_mic_wireplumber_conf_covers_busy_pro_audio_and_non_acp_nodes(self):
         import gen
@@ -4703,22 +4726,48 @@ class Units(unittest.TestCase):
         # them all with one rewrite.
         for name in ("speakerguardd-provision.service", "speakerguardd-selfcheck.service", "speakerguardd-switchtest.service",
                      "speakerguardd-session.service", "speakerguardd-seat.service", "speakerguardd-graph.service",
-                     "speakerguardd-sleep.service"):
+                     "speakerguardd-ready.service", "speakerguardd-sleep.service"):
             for l in self.unit(name):
                 if l.startswith(("ExecStart=", "ExecStartPost=", "ExecStop=", "ExecStopPost=", "ExecCondition=")):
                     self.assertTrue(l.split("=", 1)[1].startswith("/usr/libexec/speakerguardd/"), l)
         self.assertIn("Before=pipewire.service wireplumber.service", self.unit("speakerguardd-graph.service"))
         self.assertIn("WantedBy=pipewire.service", self.unit("speakerguardd-graph.service"))
         self.assertNotIn("RequiredBy=pipewire.service", self.unit("speakerguardd-graph.service"))
+        ready = self.unit("speakerguardd-ready.service")
+        self.assertIn("ConditionPathExists=/run/speakerguardd-graph/preparing.state", ready)
+        self.assertIn("Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pre.target", ready)
+        self.assertIn("WantedBy=graphical-session-pre.target", ready)
+        self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision wait-ready --timeout 3", ready)
+        # systemd waits for After= even when the condition then skips the unit:
+        # an order after the audio units would hold every desktop for them.
+        self.assertIn("Wants=pipewire.service", ready)
+        self.assertEqual([l for l in ready if l.startswith("After=")], [])
+        # RT priority drop-ins for PipeWire / WirePlumber / user@.service
+        units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
+        with open(os.path.join(units, "user@.service.d", "50-speakerguardd-rt.conf")) as f:
+            rt_user = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        self.assertIn("LimitRTPRIO=0:20", rt_user)
+        self.assertIn("LimitNICE=20:-11", rt_user)
+        self.assertFalse([l for l in rt_user if l.startswith("LimitRTTIME=")])
+        for svc in ("pipewire.service.d", "wireplumber.service.d"):
+            with open(os.path.join(units, svc, "50-speakerguardd-rt.conf")) as f:
+                rt_svc = f.read()
+            self.assertIn("LimitRTPRIO=20", rt_svc)
+            self.assertIn("LimitNICE=-11", rt_svc)
+            self.assertIn("LimitRTTIME=200ms", rt_svc)
+        self.assertIn("LimitRTPRIO=20", ses)
+        self.assertIn("LimitNICE=-11", ses)
+        self.assertIn("LimitRTTIME=200ms", ses)
         # No unit or drop-in of this tree starts, enables or gates an older
         # speaker daemon: there is no fallback to speakersafetyd or 0.1.
-        units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
         self.assertFalse(os.path.exists(os.path.join(units, "legacy-gate.conf")))
-        for name in os.listdir(units):
-            with open(os.path.join(units, name)) as f:
-                text = f.read()
-            self.assertNotIn("speakersafetyd", text, name)
-            self.assertNotIn("speakerguardd-gate legacy", text, name)
+        for dirpath, _, filenames in os.walk(units):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                with open(path) as f:
+                    text = f.read()
+                self.assertNotIn("speakersafetyd", text, path)
+                self.assertNotIn("speakerguardd-gate legacy", text, path)
         for u in (sup, chk, prv, swt):
             self.assertFalse([l for l in u if l.startswith(("OnFailure=", "OnSuccess="))])
         # A unit the gate skips must not fail first on the configuration that
@@ -4852,6 +4901,373 @@ class SpeakerDefault(Base):
         os.unlink(path)
         os.makedirs(path)
         self.assertFalse(prov.migrate_speaker_default())
+
+class OotbFirstbootTests(Base):
+    def test_setup_sessions_provision_without_regular_users(self):
+        # GNOME Initial Setup (greeter) and Plasma Setup (plasma-setup user)
+        # both admit first-boot provisioning before any regular user exists.
+        self.patch(prov, "regular_users", lambda rng: [])
+        users = {"gnome-initial-setup": 60578, "plasma-setup": 977}
+        self.patch(prov, "by_name", lambda n: types.SimpleNamespace(
+            pw_name=n, pw_uid=users[n], pw_gid=1, pw_dir="/run/x", pw_shell="/bin/sh") if n in users else None)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
+        for name, cls in (("gnome-initial-setup", "greeter"), ("plasma-setup", "user")):
+            with self.subTest(name=name):
+                self.patch(prov, "_seat0_active_session", lambda n=name, c=cls: (n, c, 5))
+                self.assertEqual(prov.seat0_greeter(), name)
+                self.assertEqual(prov.resolve_seat_user(self.p, {}, etc=os.path.join(self.t, "etc")), (name, "greeter"))
+                self.assertEqual(self.run_(), 0)
+                self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], name)
+
+    def test_plasmalogin_autologin_is_recognized(self):
+        d = os.path.join(self.t, "etc", "plasmalogin.conf.d")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "99-plasma-setup.conf"), "w") as f:
+            f.write("[Autologin]\nUser=plasma-setup\nSession=plasma\n")
+        self.assertEqual(REAL_AUTOLOGIN_USER(os.path.join(self.t, "etc")), "plasma-setup")
+
+    def test_seat_leaves_inflight_fetch_alone(self):
+        marker = os.path.join(self.t, "seat-pending")
+        prov.write_atomic(marker, "then\n")
+        os.makedirs(os.path.dirname(self.p.upgrade_preparing), exist_ok=True)
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        calls = []
+        self.patch(prov, "seat0_user", lambda rng: "alice")
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov.subprocess, "run", lambda c, **k: calls.append(c) or prov.subprocess.CompletedProcess(
+            c, 0, "start\n" if "show" in c else "", ""))
+        os.makedirs(self.p.state, exist_ok=True)
+        a = self.args("seat", seat_pending=marker, upgrade_unit=prov.UPGRADE_UNIT)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual([c for c in calls if "restart" in c], [])
+
+    def test_preparing_placeholder_links_when_pending_and_unlinks_when_ready(self):
+        import gen
+        home = os.path.join(self.t, "home")
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = home
+        try:
+            self.assertEqual(prov.cmd_preparing_on(self.args("preparing-on"), self.p), 0)
+            chain = os.path.join(self.p.preparing_dir, gen.PREPARING_CHAIN)
+            conf = os.path.join(self.p.preparing_dir, gen.PREPARING_PIPEWIRE)
+            self.assertIn("Speakers are being prepared", open(chain).read())
+            self.assertIn("node.virtual        = false", open(chain).read())
+            self.assertIn("preparing-sink", open(conf).read())
+            # Retry pending, no speaker graph yet -> placeholder linked
+            prov.write_atomic(self.p.upgrade_retry, "next=30\nreason=network\n")
+            self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+            self.assertEqual(prov.cmd_graph_user(self.args("graph-user", switch_test_wait=0), self.p), 0)
+            link = os.path.join(home, "pipewire", "pipewire.conf.d", gen.PREPARING_PIPEWIRE)
+            self.assertTrue(os.path.islink(link))
+            # Speaker graph passes -> real graph linked and placeholder removed
+            os.makedirs(self.p.etc, exist_ok=True)
+            os.makedirs(os.path.join(self.p.raw), exist_ok=True)
+            os.makedirs(os.path.join(self.p.graph, "pipewire"), exist_ok=True)
+            os.makedirs(os.path.join(self.p.graph, "wireplumber"), exist_ok=True)
+            prov.write_atomic(os.path.join(self.p.raw, gen.RAW_RULES), "# raw\n")
+            prov.write_atomic(os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf"), "# spk\n")
+            prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\n")
+            prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\nuid={os.getuid()}\n")
+            self.assertEqual(prov.cmd_graph_user(self.args("graph-user", switch_test_wait=0), self.p), 0)
+            self.assertFalse(os.path.lexists(link))
+            self.assertTrue(os.path.islink(os.path.join(home, "pipewire", "pipewire.conf.d", "sgv2-j316.conf")))
+            self.assertEqual(prov.cmd_preparing_off(self.args("preparing-off"), self.p), 0)
+            self.assertFalse(os.path.exists(conf))
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+    def test_wait_preparing_releases_on_need_session_and_skips_greeter(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        # Non-regular UID (greeter/setup) never waits
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": False)
+        t0 = prov.time.monotonic()
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=5.0), self.p), 0)
+        self.assertLess(prov.time.monotonic() - t0, 0.5)
+        # Regular user releases immediately when stage switches to need-session for their UID
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        naps = []
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 2:
+                prov.write_atomic(self.p.upgrade_preparing, f"stage=need-session\npid={os.getpid()}\nuid={os.getuid()}\n")
+        self.patch(prov.time, "sleep", nap)
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(len(naps), 2)
+        # Also releases if graph_state passes for this user while waiting
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=compile\npid={os.getpid()}\n")
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\n")
+        naps2 = []
+        def nap2(s):
+            naps2.append(s)
+            if len(naps2) == 2:
+                prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\nuid={os.getuid()}\n")
+        self.patch(prov.time, "sleep", nap2)
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(len(naps2), 2)
+
+    def test_wait_preparing_and_wait_ready_share_one_deadline(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        os.makedirs(os.path.join(self.p.run_user, str(os.getuid())), exist_ok=True)
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        now = [100.0]
+        def fake_sleep(dt):
+            now[0] += dt
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov.time, "sleep", fake_sleep)
+        self.assertEqual(prov.PREPARING_WAIT_S, 3.0)
+        # Active stage=fetch: running wait_preparing() and cmd_wait_ready() back
+        # to back shares one 3 s budget, even if aurora-speaker-upgrade restarts
+        # with a new PID or an older unit passes --timeout 30.
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        prov.wait_preparing(self.p)
+        after_wait = now[0]
+        self.assertGreaterEqual(after_wait, 103.0)
+        self.assertLessEqual(after_wait, 103.2)
+        # Simulate a restarted aurora-speaker-upgrade PID (init pid 1 is alive).
+        prov.write_atomic(self.p.upgrade_preparing, "stage=compile\npid=1\n")
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=30.0), self.p), 0)
+        self.assertEqual(now[0], after_wait)
+        # Also verify wait_handover() does not add another 5 s on top of the
+        # expired shared budget when preparing ran in this login.
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, "SGV2_UID=99999\nSGV2_USER=other\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=other\n")
+        self.patch(prov, "_seat0_active_session", lambda: (ME.pw_name, "user", 1))
+        self.patch(prov, "late_session", lambda uid: os.path.join(self.p.root, "late"))
+        prov.wait_handover(self.p)
+        self.assertEqual(now[0], after_wait)
+
+    def test_wait_ready_default_sink_poll_stays_inside_shared_deadline(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(os.path.join(self.p.run_user, str(os.getuid())), exist_ok=True)
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        now = [200.0]
+        def fake_sleep(dt):
+            now[0] += dt
+            if now[0] >= 202.5:
+                prov.unlink(self.p.upgrade_preparing)
+                prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\nSGV2_MACHINE=j615\n")
+                prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\n")
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov.time, "sleep", fake_sleep)
+        self.patch(prov.subprocess, "run", lambda *a, **kw: type("R", (), {"returncode": 0, "stdout": ""})())
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=compile\npid={os.getpid()}\n")
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=3.0), self.p), 0)
+        # Remaining shared budget was 0.5 s, so the pw-metadata poll must stop
+        # at 203.0 s instead of adding another 2.0 s (204.5 s).
+        self.assertLessEqual(now[0], 203.2)
+
+class ProvisionUpgradeOverlapTest(Base):
+    """Regression tests for the J615 first-boot overlap between
+    aurora-speaker-upgrade and speakerguardd-v2-provision / seat."""
+
+    def test_gate_seat_pending_admits_only_seat_unit(self):
+        self.board("j999")
+        self.ctl({"dump_rc": 1})
+        g = os.path.join(self.t, "gate.json")
+        with open(g, "w") as f:
+            json.dump(GATE, f)
+        marker = os.path.join(self.t, "seat-pending")
+        with open(marker, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        self.patch(gate, "kernel_interface", lambda wait, **kw: ("dual", "AppleJ615"))
+        self.patch(gate, "PROVISION_CONF", os.path.join(self.t, "provision.conf"))
+
+        def decide_for(caller_unit):
+            a = types.SimpleNamespace(
+                gate=g, dt=self.dt, tuning_cli=self.cli, wait=0, state=self.p.state,
+                cmd="prepare", setting=os.path.join(self.t, "upgrade-interface"),
+                seat_pending=marker, caller_unit=caller_unit,
+            )
+            return gate.decide(a)[0]
+
+        self.assertTrue(decide_for("speakerguardd-v2-seat.service"))
+        self.assertTrue(decide_for("speakerguardd-seat.service"))
+        for non_seat in ("speakerguardd-v2-provision.service", "speakerguardd-provision.service",
+                         "speakerguardd-v2-selfcheck.service", "speakerguardd-selfcheck.service"):
+            self.assertFalse(decide_for(non_seat), non_seat)
+        # Verify cgroupv2 path parsing
+        cg = os.path.join(self.t, "cgroup")
+        for line, want in (("0::/system.slice/speakerguardd-v2-provision.service\n", "speakerguardd-v2-provision.service"),
+                           ("0::/system.slice/speakerguardd-v2-seat.service\n", "speakerguardd-v2-seat.service"),
+                           ("0::/user.slice/user-1000.slice/session-2.scope\n", None)):
+            with open(cg, "w") as f:
+                f.write(line)
+            self.assertEqual(gate._caller_unit(cg), want)
+
+    def test_session_start_resolves_installed_v2_graph_unit(self):
+        udir = os.path.join(self.p.root, "usr", "lib", "systemd", "user")
+        os.makedirs(udir, exist_ok=True)
+        with open(os.path.join(udir, "speakerguardd-v2-graph.service"), "w") as f:
+            f.write("[Unit]\n")
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.session_stopped, "user=alice\nunits=pipewire.socket,pipewire.service\n")
+        calls = []
+
+        def fake_usctl(user, *a, timeout=60):
+            calls.append((user, a))
+            return prov.subprocess.CompletedProcess(a, 0, "", "")
+
+        self.patch(prov, "user_systemctl", fake_usctl)
+        self.patch(prov, "unit_states", lambda user, units, timeout=20: {u: "active" for u in units})
+        down = prov.session_start(self.p, "speakerguardd-graph.service", wait=1.0)
+        self.assertEqual(down, [])
+        self.assertEqual(calls[0], ("alice", ("start", "speakerguardd-v2-graph.service")))
+        self.assertEqual(calls[1], ("alice", ("reset-failed", "speakerguardd-v2-session.service")))
+
+    def test_cmd_run_serializes_behind_prepare_lock_and_reenters_for_ancestor(self):
+        import fcntl
+        import threading
+
+        os.makedirs(self.p.graph, exist_ok=True)
+        fd = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entered = []
+        done = threading.Event()
+
+        def worker():
+            with prov.prepare_lock(self.p):
+                entered.append(time.monotonic())
+            done.set()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        time.sleep(0.15)
+        self.assertEqual(entered, [])
+        released_at = time.monotonic()
+        os.close(fd)
+        t.join(timeout=5)
+        self.assertTrue(done.is_set())
+        self.assertGreaterEqual(entered[0], released_at - 0.01)
+
+        # Direct child of the lock holder re-enters without deadlocking
+        fd2 = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd2, fcntl.LOCK_EX)
+        old_env = os.environ.get(prov.PREPARE_LOCK_ENV)
+        os.environ[prov.PREPARE_LOCK_ENV] = str(os.getpid())
+        try:
+            with prov.prepare_lock(self.p):
+                reentered = True
+            self.assertTrue(reentered)
+        finally:
+            if old_env is None:
+                os.environ.pop(prov.PREPARE_LOCK_ENV, None)
+            else:
+                os.environ[prov.PREPARE_LOCK_ENV] = old_env
+            os.close(fd2)
+
+    def test_cmd_run_defers_when_seat_pending_without_interface_or_bundle(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, prov.GENERATED + "\nSGV2_USER=alice\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("run")
+        a.seat_pending = sp
+        mic_called = []
+        self.patch(prov, "mic_step", lambda *_: mic_called.append(True))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = prov.cmd_run(a, self.p)
+        self.assertEqual(rc, prov.EXIT_NO_SEAT)
+        self.assertFalse(os.path.exists(self.p.conf))
+        self.assertEqual(mic_called, [])
+
+    def test_seat_waits_for_active_upgrade_lock(self):
+        import fcntl
+        import threading
+
+        os.makedirs(os.path.dirname(self.p.upgrade_lock), exist_ok=True)
+        fd = os.open(self.p.upgrade_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        checked = []
+
+        def release_soon():
+            time.sleep(0.2)
+            checked.append(("release", time.monotonic()))
+            os.close(fd)
+
+        t = threading.Thread(target=release_soon)
+        t.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            ok = prov.wait_for_upgrade(self.p, limit=5.0)
+        done_at = time.monotonic()
+        t.join(timeout=5)
+        self.assertTrue(ok)
+        self.assertEqual(len(checked), 1)
+        self.assertGreaterEqual(done_at, checked[0][1] - 0.01)
+
+    def test_locked_handover_skips_v2_restart_when_seat_pending(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.conf,
+                          prov.GENERATED + "\nSGV2_USER=olduser\nSGV2_UID=999\nSGV2_ARGS=\"--uid 999 --x\"\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=olduser\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("seat")
+        a.seat_pending = sp
+        a.unit = "speakerguardd-v2.service"
+        calls = []
+        self.patch(prov, "by_name", lambda n: ME)
+        self.patch(prov, "release_host", lambda p, u: True)
+        self.patch(prov, "restart_released", lambda *_: None)
+        self.patch(prov, "unit_state", lambda u: ("inactive", False, 0))
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "ensure_pipewire_graph_requirement", lambda *_: None)
+        self.patch(prov, "refresh_session", lambda *_: None)
+        self.patch(prov, "restore_stopped_sockets", lambda *_: [])
+        with mock.patch.object(prov.subprocess, "run", lambda cmd, **kw: (calls.append(cmd), prov.subprocess.CompletedProcess(cmd, 0, "", ""))[1]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                prov.locked_handover(a, self.p, ME.pw_name, True)
+        self.assertNotIn(["systemctl", "restart", "--no-block", "speakerguardd-v2.service"], calls)
+
+    def test_cmd_seat_starts_limit_after_upgrade_wait(self):
+        a = self.args("seat")
+        a.seat_state = os.path.join(self.t, "seat0")
+        with open(a.seat_state, "w") as f:
+            f.write("ACTIVE=c1\n")
+        now = [100.0]
+        seen_limits = []
+        rounds = []
+
+        def fake_wait(p, lock_path=None):
+            # Simulate waiting 34 s for aurora-speaker-upgrade (> SEAT_LIMIT_S = 30 s)
+            now[0] += 34.0
+            return True
+
+        def fake_seat_round(args, p):
+            rounds.append(now[0])
+            return False
+
+        def fake_seat_changed(path, seen, limit):
+            seen_limits.append(limit)
+            return False
+
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov, "wait_for_upgrade", fake_wait)
+        self.patch(prov, "seat_round", fake_seat_round)
+        self.patch(prov, "seat_changed", fake_seat_changed)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(len(rounds), 1)
+        # Deadline must be computed AFTER wait_for_upgrade (134 + 30 = 164), not before (130)
+        self.assertEqual(seen_limits, [134.0 + prov.SEAT_LIMIT_S])
+
+        # When wait_for_upgrade times out (False), cmd_seat returns 0 without calling seat_round
+        rounds.clear()
+        seen_limits.clear()
+        self.patch(prov, "wait_for_upgrade", lambda p, lock_path=None: False)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(rounds, [])
+        self.assertEqual(seen_limits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

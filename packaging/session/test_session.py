@@ -2959,6 +2959,19 @@ class MicArrayNode(unittest.TestCase):
         self.answers = True
         self.assertTrue(self.array.step(1.0))
 
+    def test_the_tools_come_from_the_directory_of_the_given_pipewire(self):
+        self.grant("controlC3", "pcmC3D0c")
+        ran = []
+
+        def run(argv, **kw):
+            ran.append(argv[0])
+            return self.run_tool([os.path.basename(argv[0]), *argv[1:]], **kw)
+
+        array = sgs.MicArray(os.path.join(self.PIPEWIRE, "sgv2-mic-j316.conf"), pipewire="/opt/pw/bin/pipewire", run=run,
+                             proc_asound=self.proc, dev_snd=self.dev)
+        self.assertTrue(array.step(0.0))
+        self.assertEqual(ran, ["/opt/pw/bin/pw-dump", "/opt/pw/bin/pw-cli", "/opt/pw/bin/pw-dump"])
+
     def test_a_node_that_cannot_be_created_is_tried_again_with_a_growing_delay(self):
         self.grant("controlC3", "pcmC3D0c")
         self.works = False
@@ -3175,6 +3188,32 @@ class CardAccess(unittest.TestCase):
                 self.assertEqual(cm.exception.errno, errno.EMFILE)
             finally:
                 sgs.os.open = real_open
+
+
+class PreparingSinkTest(unittest.TestCase):
+    def test_preparing_sink_is_replaced_as_default_sink(self):
+        self.assertIsNotNone(sgs.REPLACED_SPEAKER_SINK.fullmatch("sgv2.preparing"))
+
+    def test_preparing_wanted_stops_on_pass_or_clear(self):
+        with tempfile.TemporaryDirectory() as td:
+            prep = os.path.join(td, "preparing.state")
+            retry = os.path.join(td, "retry.state")
+            gstate = os.path.join(td, "state")
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
+            with open(prep, "w") as f:
+                f.write("stage=fetch\n")
+            self.assertTrue(sgs.preparing_wanted((prep, retry), gstate))
+            with open(gstate, "w") as f:
+                f.write("result=pass\n")
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
+            with open(gstate, "w") as f:
+                f.write("result=off\n")
+            os.unlink(prep)
+            with open(retry, "w") as f:
+                f.write("next=30\n")
+            self.assertTrue(sgs.preparing_wanted((prep, retry), gstate))
+            os.unlink(retry)
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
 
 
 if __name__ == "__main__":
