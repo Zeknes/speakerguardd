@@ -61,7 +61,15 @@ fn propstrip_path() -> String {
 #[test]
 fn compiler_refuses_rates_the_plugin_cannot_use() {
     let mut t = tuning(&spp3_files(4), "c-rates");
-    for rate in [0, 44_100, 88_200, 96_000, 176_400, 192_000] {
+    // Proved speaker rates compile cleanly.
+    for rate in [44_100, 48_000, 88_200, 96_000] {
+        t.selection.sample_rate = Some(rate);
+        t.selection.substitutions.insert("fs".into(), rate.to_string());
+        let c = compile(&t, &mut Diagnostics::default()).unwrap_or_else(|e| panic!("rejected {rate} Hz: {e}"));
+        assert_eq!(c.sample_rate, rate as u32);
+    }
+    // Unproved rates remain refused fail-closed.
+    for rate in [0, 32_000, 176_400, 192_000] {
         t.selection.sample_rate = Some(rate);
         t.selection.substitutions.insert("fs".into(), rate.to_string());
         let Err(err) = compile(&t, &mut Diagnostics::default()) else { panic!("accepted {rate} Hz") };
