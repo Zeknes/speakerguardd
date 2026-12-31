@@ -120,6 +120,12 @@ as PipeWire's `filter-chain.conf`) holding
   "Apple" and its variant), at priority 2005, the priority aurora-audio gives
   its own microphone filter, so its headset rules still sit above it.
 
+Both internal array carrier nodes (`sgv2.mic.raw.<machine>` and
+`sgv2.mic.<machine>.in`) set `state.restore-props = false` and
+`channelmix.lock-volumes = true`, so WirePlumber does not write saved or
+default stereo `channelVolumes` onto them and their raw channels stay at
+unity ahead of the beamformer.
+
 **Checking a speaker measurement.** The microphone self-check verifies
 the plugin and blob. To check a saved mono 16-bit PCM recording from the
 processed source before analysing it, run from the repository root

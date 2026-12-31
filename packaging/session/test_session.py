@@ -1368,22 +1368,48 @@ class Generated(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(muted, {name: name == "control" for name in streams})
 
+    def test_only_internal_mic_nodes_opt_out_of_saved_mixer_state_and_lock_volumes(self):
+        for m in gen.machines():
+            d = gen.mic_machine(m)
+            if d is None:
+                continue
+            n = gen.mic_names(m)
+            raw = gen.mic_pipewire_conf(d)
+            chain = gen.mic_chain_conf(d)
+            blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", raw + chain, re.S)
+            opted_out = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                         if re.search(r"(?m)^\s*state\.restore-props\s*=\s*false$", b)]
+            locked = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                      if re.search(r"(?m)^\s*channelmix\.lock-volumes\s*=\s*true$", b)]
+            mon_off = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                       if re.search(r"(?m)^\s*monitor\.channel-volumes\s*=\s*false$", b)]
+            expected = [n["raw"], n["capture"]]
+            self.assertEqual(opted_out, expected, m)
+            self.assertEqual(locked, expected, m)
+            self.assertEqual(mon_off, expected, m)
+            self.assertNotIn(n["source"], opted_out, m)
+            self.assertNotIn(n["source"], locked, m)
+
     @unittest.skipUnless(shutil.which("lua"), "requires Lua for the WirePlumber hook")
     def test_mic_hook_only_clears_a_stale_capture_flag(self):
         desc = gen.mic_machine("j413")
         stub = """
-local hook
+local hooks = {}
 function SimpleEventHook (t)
-  hook = t
+  hooks[t.name] = t
   return { register = function () end }
 end
 function Constraint (t) return t end
 function EventInterest (t) return t end
+package.loaded["common-utils"] = {
+  parseParam = function (p) return p end
+}
 package.loaded["linking-utils"] = {
   unwrap_select_target_event = function (_, e) return nil, nil, nil, e.props, e.flags end
 }
 """
         cases = """
+local hook = assert (hooks["linking/sgv2-mic-target"])
 local function check (target, class, defined, expected)
   local flags = { has_defined_target = defined, has_node_defined_target = true }
   hook.execute { props = { ["target.object"] = target, ["media.class"] = class }, flags = flags }
@@ -1398,6 +1424,212 @@ check ("sgv2.mic.other", capture, false, true)
 check (nil, capture, false, true)
 """
         subprocess.run(["lua", "-"], input=stub + gen.mic_target_hook(desc) + cases, text=True, check=True)
+
+    @unittest.skipUnless(shutil.which("lua"), "requires Lua for the WirePlumber hook")
+    def test_mic_hook_normalizes_mismatched_channel_volumes(self):
+        desc = gen.mic_machine("j413")
+        stub = """
+local hooks = {}
+function SimpleEventHook (t)
+  hooks[t.name] = t
+  return { register = function () end }
+end
+function Constraint (t) return t end
+function EventInterest (t) return t end
+Pod = {
+  Array = function (t) return t end,
+  Object = function (t) return t end,
+}
+package.loaded["common-utils"] = {
+  parseParam = function (p, kind)
+    assert (kind == "Props")
+    return p
+  end
+}
+package.loaded["linking-utils"] = {}
+"""
+        cases = """
+local fix = assert (hooks["node/sgv2-mic-channel-volumes"])
+local forget = assert (hooks["node/sgv2-mic-channel-volumes-forget"])
+
+local function make_node (id, channels, vols)
+  local sent = {}
+  local node = {
+    id = id,
+    properties = { ["audio.channels"] = channels },
+    iterate_params = function (_, kind)
+      assert (kind == "Props")
+      local done = false
+      return function ()
+        if done then return nil end
+        done = true
+        return { channelVolumes = vols }
+      end
+    end,
+    set_param = function (_, kind, pod)
+      assert (kind == "Props")
+      assert (pod.mute == nil and pod.volume == nil)
+      table.insert (sent, pod.channelVolumes)
+    end,
+  }
+  return node, sent
+end
+
+local function run (node)
+  fix.execute ({ get_subject = function () return node end })
+end
+
+-- Stereo default [1.0, 1.0] collapses to mono [1.0].
+local n1, s1 = make_node (10, "1", { 1.0, 1.0 })
+run (n1)
+assert (#s1 == 1 and #s1[1] == 2 and s1[1][1] == "Spa:Float" and s1[1][2] == 1.0)
+
+-- Repeated identical mismatched Props on the same node does not loop.
+run (n1)
+assert (#s1 == 1)
+
+-- Once PipeWire reports the fixed 1-channel array, guard clears.
+local n1_ok, s1_ok = make_node (10, "1", { 1.0 })
+run (n1_ok)
+assert (#s1_ok == 0)
+
+-- Zero and asymmetric stereo volumes preserve level (max finite non-negative).
+local n2, s2 = make_node (11, "1", { 0.0, 0.0 })
+run (n2)
+assert (#s2 == 1 and s2[1][2] == 0.0)
+
+local n3, s3 = make_node (12, "1", { 0.0, 0.5 })
+run (n3)
+assert (#s3 == 1 and s3[1][2] == 0.5)
+
+-- NaN/Inf falls back to 1.0.
+local n4, s4 = make_node (13, "1", { 0/0, math.huge })
+run (n4)
+assert (#s4 == 1 and s4[1][2] == 1.0)
+
+-- Node removal clears guard so a recycled id normalizes again.
+forget.execute ({ get_subject = function () return n2 end })
+run (n2)
+assert (#s2 == 2 and s2[2][2] == 0.0)
+"""
+        subprocess.run(["lua", "-"], input=stub + gen.mic_target_hook(desc) + cases, text=True, check=True)
+
+    @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
+                         "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
+    def test_mic_channel_volumes_match_channels(self):
+        desc = gen.mic_machine("j413")
+        names = gen.mic_names(desc["key"])
+        raw_conf = gen.mic_pipewire_conf(desc)
+        chain_conf = gen.mic_chain_conf(desc)
+        raw_props = re.search(r"args = \{(.*?)\n\s*\}", raw_conf, re.S)[1]
+        in_props = re.search(r"capture\.props = \{(.*?)\n\s*\}", chain_conf, re.S)[1]
+        src_props = re.search(r"playback\.props = \{(.*?)\n\s*\}", chain_conf, re.S)[1]
+
+        def strip_alsa(props):
+            lines = []
+            for line in props.splitlines():
+                if any(k in line for k in ("factory.name", "api.alsa.path", "target.object")):
+                    continue
+                lines.append(line)
+            return "\n".join(lines)
+
+        def replay(pre_state, want_source):
+            with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+                env = dict(PATH=os.environ["PATH"], HOME=root, XDG_RUNTIME_DIR=root,
+                           PIPEWIRE_RUNTIME_DIR=root, DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
+                st = Path(root, ".local/state/wireplumber")
+                st.mkdir(parents=True)
+                # Control stream proves WirePlumber's node/restore-stream ran
+                # before we inspect the mic nodes.
+                state_text = (pre_state or "[stream-properties]\n") + (
+                    'Output/Audio:media.name:sgv2-wp-control={"mute":true}\n'
+                )
+                (st / "stream-properties").write_text(state_text)
+                wp_dir = Path(root, ".config/wireplumber/wireplumber.conf.d")
+                wp_dir.mkdir(parents=True)
+                (wp_dir / "00-policy.conf").write_text(
+                    "wireplumber.profiles = { policy = { support.dbus = disabled "
+                    "support.portal-permissionstore = disabled support.logind = disabled } }\n")
+                hook = Path(root, gen.MIC_TARGET)
+                hook.write_text(gen.mic_target_hook(desc))
+                (wp_dir / "61-mic.conf").write_text(gen.mic_wireplumber_conf(desc, hook=str(hook)))
+                pw_dir = Path(root, ".config/pipewire/pipewire.conf.d")
+                pw_dir.mkdir(parents=True)
+                (pw_dir / "sgv2-mic-raw.conf").write_text(
+                    "context.objects = [ {\n  factory = adapter\n  args = {\n"
+                    "    factory.name = support.null-audio-sink\n"
+                    f"{strip_alsa(raw_props)}\n  }}\n}} ]\n")
+                chain = Path(root, "mic.chain.conf")
+                chain.write_text(
+                    "context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert "
+                    "support.* = support/libspa-support }\n"
+                    "context.modules = [\n"
+                    "  { name = libpipewire-module-protocol-native }\n"
+                    "  { name = libpipewire-module-client-node }\n"
+                    "  { name = libpipewire-module-adapter }\n"
+                    "  { name = libpipewire-module-filter-chain\n"
+                    "    args = {\n"
+                    f'      node.description = "{gen.mic_name(desc)}"\n'
+                    f'      media.name = "{gen.mic_name(desc)}"\n'
+                    "      filter.graph = {\n"
+                    "        nodes = [ { type = builtin name = mix label = mixer } ]\n"
+                    '        inputs = [ "mix:In 1" "mix:In 2" "mix:In 3" ]\n'
+                    '        outputs = [ "mix:Out" ]\n'
+                    "      }\n"
+                    f"      capture.props = {{\n{strip_alsa(in_props)}\n      }}\n"
+                    f"      playback.props = {{\n{src_props}\n      }}\n"
+                    "    }\n  }\n]\n")
+
+                def launch(*args):
+                    proc = stack.enter_context(subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL))
+                    stack.callback(proc.kill)
+                    return proc
+
+                launch("pipewire")
+                deadline = time.monotonic() + 5
+                while not Path(root, "pipewire-0").exists():
+                    self.assertLess(time.monotonic(), deadline, "PipeWire failed to start")
+                    time.sleep(0.05)
+                launch("wireplumber", "-p", "policy")
+                launch("pipewire", "-c", str(chain))
+                launch("pw-loopback", "-n", "sgv2-wp-control",
+                       "-i", "node.autoconnect=false node.passive=true",
+                       "-o", "node.autoconnect=false node.name=sgv2-wp-control media.name=sgv2-wp-control")
+                want_names = set(names.values())
+                while True:
+                    objects = json.loads(subprocess.check_output(["pw-dump"], env=env, timeout=5))
+                    got = {}
+                    control_muted = False
+                    for o in objects:
+                        if not o["type"].endswith(":Node"):
+                            continue
+                        name = o["info"]["props"].get("node.name")
+                        for p in o["info"]["params"].get("Props", []):
+                            if name == "sgv2-wp-control" and p.get("mute") is True:
+                                control_muted = True
+                            if name in want_names and "channelVolumes" in p:
+                                got[name] = (p["channelVolumes"], p.get("channelMap"), p.get("mute"))
+                    if control_muted and got.keys() == want_names and got.get(names["source"]) == want_source:
+                        return got
+                    self.assertLess(time.monotonic(), deadline, (control_muted, got))
+                    time.sleep(0.05)
+
+        fresh = replay(None, ([1.0], ["MONO"], False))
+        self.assertEqual(fresh[names["raw"]], ([1.0, 1.0, 1.0], ["AUX0", "AUX1", "AUX2"], False))
+        self.assertEqual(fresh[names["capture"]], ([1.0, 1.0, 1.0], ["AUX0", "AUX1", "AUX2"], False))
+        self.assertEqual(fresh[names["source"]], ([1.0], ["MONO"], False))
+
+        media = gen.mic_name(desc).replace(" ", r"\s")
+        stale = replay(
+            "[stream-properties]\n"
+            f'Audio/Source/Internal:node.name:{names["raw"]}={{"channelVolumes":[0.1, 0.1], "channelMap":["AUX0", "AUX1", "AUX2"], "mute":true, "volume":1.0}}\n'
+            f'Input/Audio:media.name:{media}={{"channelVolumes":[0.1, 0.1], "channelMap":["AUX0", "AUX1", "AUX2"], "mute":true, "volume":1.0}}\n'
+            f'Audio/Source:media.name:{media}={{"channelVolumes":[0.25, 0.25], "channelMap":["MONO"], "mute":true, "volume":1.0}}\n',
+            ([0.25], ["MONO"], True),
+        )
+        self.assertEqual(stale[names["raw"]], ([1.0, 1.0, 1.0], ["AUX0", "AUX1", "AUX2"], False))
+        self.assertEqual(stale[names["capture"]], ([1.0, 1.0, 1.0], ["AUX0", "AUX1", "AUX2"], False))
+        self.assertEqual(stale[names["source"]], ([0.25], ["MONO"], True))
 
     @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
                          "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
